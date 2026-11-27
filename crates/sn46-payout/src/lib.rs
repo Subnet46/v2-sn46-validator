@@ -1,0 +1,49 @@
+//! DRAFT: from what miners are owed to a weight row, and back to their balances. Pure functions
+//! over the `sn46-types` vocabulary: no I/O, no clock, no floats.
+//!
+//! The rules (experiments B and C, campaign `v2-prototype-20261126`, and the corner cases in
+//! `corner-cases-payout.md`):
+//!
+//! - **A row is an apportionment.** Each payable claim `c` has the exact share `c / D` of the pool,
+//!   `D = max(total claims, pool)`. For a row summing to `S` a miner gets `floor(c x S / D)`
+//!   weights. When the pool is short the lost fractions are handed back by largest remainder, never
+//!   past `c x S / pool`. Whatever is left is the burn weight.
+//! - **No rounding can pay past a claim.** Every weight satisfies `w x pool <= c x S` exactly, so
+//!   `pool x w / S` is at most the claim whichever way the chain rounds.
+//! - **Yuma rows are built max-upscaled** (largest entry 65,535) so the chain's own rescale is the
+//!   identity. **Null rows sum to 65,535** and are stored raw.
+//! - **Never empty.** Nothing payable, a pool worth nothing, or every weight rounding to zero all
+//!   give the all-burn row.
+//! - **A balance never goes negative.** What the chain credits above a claim is the miner's to keep
+//!   and is reported, not carried as a debt (decision: refunds are on us, no clawback).
+//!
+//! Reading order: [`row`], [`chain`], [`carry`], [`summary`].
+
+pub mod carry;
+pub mod chain;
+pub mod row;
+pub mod summary;
+pub mod wide;
+
+/// The largest single weight, and what a Null row sums to.
+pub const WEIGHT_MAX: u16 = u16::MAX;
+
+/// The most payees one row may carry. The chain allows at most 4,096 UIDs on a subnet; SN46 has
+/// 256 today.
+pub const PAYEES_MAX: usize = 4_096;
+
+/// The most lines one summary may carry. More than the payees, because a miner who has left the
+/// subnet keeps a line for as long as a balance is owed; only lines of registered hotkeys reach
+/// the row, so a long tail of stale balances never stops a row from being built. A ledger that
+/// outgrows this must settle stale balances in cash first (open question in the findings).
+pub const LINES_MAX: usize = 16_384;
+
+/// The most model lines one miner may have in one epoch (models times rate versions).
+pub const MODEL_LINES_MAX: usize = 64;
+
+sn46_types::static_check!(PAYEES_MAX < WEIGHT_MAX as usize, "the rounding residue fits a weight");
+sn46_types::static_check!(LINES_MAX >= PAYEES_MAX, "every registered hotkey can have a line");
+sn46_types::static_check!(
+    sn46_types::epoch::WEIGHT_SUM == WEIGHT_MAX as u32,
+    "a Null row is a sn46-types WeightRow"
+);

@@ -1,0 +1,21 @@
+[package]
+name = "sn46-payout"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "DRAFT: what miners are owed -> a weight row, the carried balance and the epoch summary. Pure."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { path = "../../../sn46-shared/crates/sn46-types" }
+thiserror = "2"
+
+[dev-dependencies]
+# The independent reference the row is checked against (also used by the fuzz targets).
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+# Only to show what a deserialised (so unvalidated) `Pool` does to an audit.
+serde_json = "1"
