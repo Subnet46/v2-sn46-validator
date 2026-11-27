@@ -16,7 +16,9 @@ use sn46_types::units::{Owed, RateCard, TokenCounts, Tokens, Units};
 
 use crate::carry::{Carried, CarryError, CarryInputs, PoolSplit, carry, entitlement};
 use crate::chain::value;
-use crate::row::{Claim, PayRow, RowInputs, pool_is_consistent, pool_value, row_from_claims};
+use sn46_types::epoch::WeightRow;
+
+use crate::row::{Claim, RowInputs, pool_value, row_from_claims};
 use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX};
 
 /// One registered hotkey as the chain has it when the row is built.
@@ -115,7 +117,7 @@ pub struct MinerInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltEpoch {
     pub summary: EpochSummary,
-    pub row: PayRow,
+    pub row: WeightRow,
     /// One per line of the summary, same order.
     pub standings: Vec<Standing>,
 }
@@ -166,7 +168,7 @@ pub enum SummaryError {
 /// What an audit recomputed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audited {
-    pub row: PayRow,
+    pub row: WeightRow,
     pub standings: Vec<Standing>,
 }
 
@@ -219,7 +221,7 @@ fn draft_line(context: &Context<'_>, miner: MinerInput) -> MinerLine {
 }
 
 /// The weight a line must carry given the row.
-fn line_weight(row: &PayRow, uid: Uid, standing: Standing) -> u16 {
+fn line_weight(row: &WeightRow, uid: Uid, standing: Standing) -> u16 {
     debug_assert!(standing != Standing::Payable || uid != row.burn().0);
     match standing {
         Standing::Payable => row.weight_of(uid),
@@ -284,10 +286,6 @@ fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), Sum
         return Err(SummaryError::Previous);
     }
     if summary.pool != context.pool {
-        return Err(SummaryError::Pool);
-    }
-    // A pool read from JSON can carry a value its own inputs do not give.
-    if !pool_is_consistent(&summary.pool) {
         return Err(SummaryError::Pool);
     }
     if summary.miners.len() > LINES_MAX {

@@ -30,7 +30,7 @@ pub const WEIGHT_MAX: u16 = u16::MAX;
 
 /// The most payees one row may carry. The chain allows at most 4,096 UIDs on a subnet; SN46 has
 /// 256 today.
-pub const PAYEES_MAX: usize = 4_096;
+pub const PAYEES_MAX: usize = sn46_types::epoch::ROW_PAYEES_MAX;
 
 /// The most lines one summary may carry. More than the payees, because a miner who has left the
 /// subnet keeps a line for as long as a balance is owed; only lines of registered hotkeys reach

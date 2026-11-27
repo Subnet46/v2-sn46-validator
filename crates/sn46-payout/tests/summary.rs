@@ -296,7 +296,6 @@ fn a_pool_read_from_json_cannot_carry_a_made_up_value() {
     let read: sn46_types::epoch::Pool = serde_json::from_str(json).unwrap();
     assert_eq!(read.value(), Units::new(15));
     assert_eq!(sn46_payout::row::pool_value(&read), 15);
-    assert!(sn46_payout::row::pool_is_consistent(&read));
     assert_eq!(read, pool_of(15));
     // And a pool whose value does not fit is refused outright.
     let huge = r#"{"alpha_rao":2000000000,"units_per_alpha":18446744073709551615}"#;
