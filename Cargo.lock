@@ -194,10 +194,12 @@ dependencies = [
 [[package]]
 name = "sn46-types"
 version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-shared.git?rev=4c4ee648e06d2647e00f95ebea2a8612d5f0ef1e#4c4ee648e06d2647e00f95ebea2a8612d5f0ef1e"
 dependencies = [
  "blake2",
  "bs58",
  "bytes",
+ "memchr",
  "serde",
  "serde_json",
  "simdutf8",
