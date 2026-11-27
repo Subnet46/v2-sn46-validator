@@ -36,10 +36,12 @@ pub const PAYEES_MAX: usize = sn46_types::epoch::ROW_PAYEES_MAX;
 /// subnet keeps a line for as long as a balance is owed; only lines of registered hotkeys reach
 /// the row, so a long tail of stale balances never stops a row from being built. A ledger that
 /// outgrows this must settle stale balances in cash first (open question in the findings).
-pub const LINES_MAX: usize = 16_384;
+/// The parser's own bound (`EpochSummary::parse`), not a copy of it: what is built must parse.
+pub const LINES_MAX: usize = sn46_types::epoch::SUMMARY_LINES_MAX;
 
-/// The most model lines one miner may have in one epoch (models times rate versions).
-pub const MODEL_LINES_MAX: usize = 64;
+/// The most model lines one miner may have in one epoch (models times rate versions); the
+/// parser's bound.
+pub const MODEL_LINES_MAX: usize = sn46_types::epoch::SUMMARY_MODEL_LINES_MAX;
 
 sn46_types::static_check!(PAYEES_MAX < WEIGHT_MAX as usize, "the rounding residue fits a weight");
 sn46_types::static_check!(LINES_MAX >= PAYEES_MAX, "every registered hotkey can have a line");

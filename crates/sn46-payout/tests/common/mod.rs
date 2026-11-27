@@ -100,9 +100,9 @@ impl Lcg {
 // ------------------------------------------------------------------ summaries and epochs
 
 use sn46_payout::summary::{Context, Metagraph, MinerInput, Payee};
-use sn46_types::epoch::ModelLine;
+use sn46_types::epoch::{ModelLine, Watermarks};
 use sn46_types::ids::{Block, EpochId, Hotkey, Model, Netuid, Network, RateVersion};
-use sn46_types::units::{PerToken, Rate, RateCard};
+use sn46_types::units::{PerToken, Rate, RateCard, TokenCounts, Tokens};
 
 pub fn hotkey(n: u16) -> Hotkey {
     let mut key = [0u8; 32];
@@ -135,9 +135,13 @@ pub fn model_line(amount: u64) -> ModelLine {
         model: Model::DeepSeekV41Flash,
         rate: RateVersion::new(1),
         requests: 1,
-        prompt: 0,
-        cached: 0,
-        completion: amount.div_ceil(12_000),
+        tokens: Tokens::new(TokenCounts {
+            prompt: 0,
+            cached: 0,
+            completion: amount.div_ceil(12_000),
+            reasoning: 0,
+        })
+        .unwrap(),
         owed: owed(amount),
     }
 }
@@ -166,5 +170,16 @@ pub fn context<'a>(
     metagraph: &'a Metagraph,
     rates: &'a [RateCard],
 ) -> Context<'a> {
-    Context { epoch: epoch(n), mode, previous: [0; 32], pool, burn_uid: uid(0), metagraph, rates }
+    Context {
+        epoch: epoch(n),
+        pay_epoch: epoch(n + 1),
+        mode,
+        watermarks: Watermarks::new(0, 0).unwrap(),
+        top_ups: &[],
+        previous: [0; 32],
+        pool,
+        burn_uid: uid(0),
+        metagraph,
+        rates,
+    }
 }

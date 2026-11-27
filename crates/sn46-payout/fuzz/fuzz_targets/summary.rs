@@ -20,7 +20,7 @@ use sn46_payout::summary::{
     Audited, Context, LinkInputs, Metagraph, MinerInput, Payee, SettledLine, Settlement, Standing,
     SummaryError, audit, audit_link, build_summary,
 };
-use sn46_types::epoch::{ConsensusMode, EpochSummary, ModelLine, Pool, PoolInputs};
+use sn46_types::epoch::{ConsensusMode, EpochSummary, ModelLine, Pool, PoolInputs, Watermarks};
 use sn46_types::ids::{Model, RateVersion};
 use sn46_types::units::{Owed, TokenCounts, Tokens, Units};
 
@@ -128,9 +128,7 @@ fn model_lines(shapes: &[ModelShape]) -> Vec<ModelLine> {
             model: Model::DeepSeekV41Flash,
             rate: card.version(),
             requests: u64::from(shape.requests).max(1),
-            prompt: counts.prompt,
-            cached: counts.cached,
-            completion: counts.completion,
+            tokens: Tokens::new(counts).unwrap(),
             owed: owed(amount),
         });
     }
@@ -232,12 +230,15 @@ fn change_model(models: &mut Vec<ModelLine>, at: usize, change: ModelChange) -> 
     match change {
         ModelChange::Rate(v) => models[at].rate = RateVersion::new(u32::from(v % 4)),
         ModelChange::Requests(n) => models[at].requests = n,
-        ModelChange::Prompt(n) => models[at].prompt = n,
-        ModelChange::PromptNudge(by) => models[at].prompt = nudge(models[at].prompt, by),
-        ModelChange::Cached(n) => models[at].cached = n,
-        ModelChange::Completion(n) => models[at].completion = n,
+        // Impossible counts cannot be written into a model line (T10): such a change is a no-op.
+        ModelChange::Prompt(n) => retoken(&mut models[at], |c| c.prompt = n),
+        ModelChange::PromptNudge(by) => {
+            retoken(&mut models[at], |c| c.prompt = nudge(c.prompt, by))
+        }
+        ModelChange::Cached(n) => retoken(&mut models[at], |c| c.cached = n),
+        ModelChange::Completion(n) => retoken(&mut models[at], |c| c.completion = n),
         ModelChange::CompletionNudge(by) => {
-            models[at].completion = nudge(models[at].completion, by)
+            retoken(&mut models[at], |c| c.completion = nudge(c.completion, by))
         }
         ModelChange::Owed(n) => {
             models[at].owed = owed(n);
@@ -270,7 +271,7 @@ fn mutate(summary: &mut EpochSummary, mutation: Mutation) -> Option<Kind> {
     let lines = summary.miners.len();
     let line_at = |n: u8| (lines > 0).then(|| usize::from(n) % lines);
     match mutation {
-        Mutation::Epoch(n) => summary.epoch = epoch(2 + u64::from(n)),
+        Mutation::Epoch(n) => summary.claim_epoch = epoch(2 + u64::from(n)),
         Mutation::Mode => {
             summary.mode = match summary.mode {
                 ConsensusMode::Yuma => ConsensusMode::Null,
@@ -353,7 +354,7 @@ fn accepted(
     rows: (&Audited, &Audited),
 ) {
     let settlement = earlier(original);
-    let link = audit_link(&LinkInputs { settlement: &settlement, top_ups: &[], next: mutant });
+    let link = audit_link(&LinkInputs { settlement: &settlement, next: mutant });
     if let Kind::Removed(at) = kind {
         // The one change that can leave a summary consistent in itself with another row: a paid
         // line deleted (under Yuma the burn weight is 65,535 with or without it). The row the
@@ -398,6 +399,9 @@ fuzz_target!(|input: Input| {
     let burn_uid = u16::from(input.burn_uid % 48);
     let rates = rate_cards();
     let ctx = Context {
+        pay_epoch: epoch(2),
+        watermarks: Watermarks::new(0, 0).unwrap(),
+        top_ups: &[],
         epoch: epoch(1),
         mode: if input.yuma { ConsensusMode::Yuma } else { ConsensusMode::Null },
         previous: [7; 32],
@@ -406,6 +410,12 @@ fuzz_target!(|input: Input| {
         metagraph: &graph,
         rates: &rates,
     };
+    if Pool::try_new(PoolInputs { alpha_rao, units_per_alpha }).is_err() {
+        // A pool that saturated cannot be read back from its inputs: never published.
+        let got = build_summary(&ctx, miners);
+        assert!(matches!(got, Err(SummaryError::Pool | SummaryError::Claim { .. })), "{got:?}");
+        return;
+    }
     if !fits {
         assert!(matches!(build_summary(&ctx, miners), Err(SummaryError::Claim { .. })));
         return;
@@ -449,3 +459,11 @@ fuzz_target!(|input: Input| {
         accepted(kind, &built.summary, &mutant, (&audited, &after));
     }
 });
+
+fn retoken(line: &mut ModelLine, change: impl FnOnce(&mut TokenCounts)) {
+    let mut counts = TokenCounts::from(line.tokens);
+    change(&mut counts);
+    if let Ok(tokens) = Tokens::new(counts) {
+        line.tokens = tokens;
+    }
+}

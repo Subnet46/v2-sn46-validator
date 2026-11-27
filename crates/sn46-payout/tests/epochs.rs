@@ -10,10 +10,10 @@ use common::{Lcg, MODES, context, epoch, hotkey, metagraph, miner, pool_of, rate
 use sn46_payout::carry::top_up;
 use sn46_payout::chain::{Realised, realised};
 use sn46_payout::summary::{
-    LinkInputs, Metagraph, Settlement, audit, audit_link, build_summary, settle_epoch,
+    Context, LinkInputs, Metagraph, Settlement, audit, audit_link, build_summary, settle_epoch,
 };
 use sn46_types::epoch::ConsensusMode::{self, Null, Yuma};
-use sn46_types::epoch::{Credited, Pool};
+use sn46_types::epoch::{AlphaRao, Credited, Pool, TopUp};
 use sn46_types::ids::Hotkey;
 use sn46_types::units::{Owed, RateCard, Units};
 
@@ -25,7 +25,7 @@ struct World {
     epoch_no: u64,
     balances: BTreeMap<Hotkey, Owed>,
     last: Option<Settlement>,
-    top_ups: Vec<(Hotkey, Owed)>,
+    top_ups: Vec<TopUp>,
     earned: u128,
     applied: u128,
     topped_up: u128,
@@ -77,19 +77,21 @@ impl World {
             .filter(|n| self.balance(**n) > 0 || earned(**n) > 0)
             .map(|n| miner(*n, self.balance(*n), earned(*n)))
             .collect();
-        let ctx = context(self.epoch_no, self.mode, pool, &self.graph, &self.rates);
+        let ctx = Context {
+            top_ups: &self.top_ups,
+            ..context(self.epoch_no, self.mode, pool, &self.graph, &self.rates)
+        };
         let built = build_summary(&ctx, miners).unwrap();
         let audited = audit(&built.summary, &ctx).unwrap();
         assert_eq!(audited.row, built.row);
         if let Some(last) = &self.last {
-            let link =
-                LinkInputs { settlement: last, top_ups: &self.top_ups, next: &built.summary };
+            let link = LinkInputs { settlement: last, next: &built.summary };
             assert_eq!(audit_link(&link), Ok(()));
         }
         let predicted = realised(&built.row, pool.alpha_rao());
-        let per_miner: Vec<(Hotkey, u64)> =
-            numbers.iter().map(|n| (hotkey(*n), credit(*n, &predicted))).collect();
-        let credited = Credited { epoch: epoch(self.epoch_no), per_miner, burned_alpha_rao: 0 };
+        let per_miner: Vec<(Hotkey, AlphaRao)> =
+            numbers.iter().map(|n| (hotkey(*n), AlphaRao::new(credit(*n, &predicted)))).collect();
+        let credited = Credited::new(epoch(self.epoch_no), per_miner, AlphaRao::ZERO).unwrap();
         let settlement = settle_epoch(&built.summary, &built.standings, &credited).unwrap();
         let mut paid = BTreeMap::new();
         for (line, settled) in built.summary.miners.iter().zip(&settlement.lines) {
@@ -113,7 +115,7 @@ impl World {
         *balance = paid.balance_after;
         self.topped_up += u128::from(paid.paid.units().get());
         if paid.paid != Owed::ZERO {
-            self.top_ups.push((hotkey(n), paid.paid));
+            self.top_ups.push(TopUp { hotkey: hotkey(n), amount: paid.paid });
         }
         self.balances.retain(|_, balance| *balance != Owed::ZERO);
     }
@@ -175,10 +177,16 @@ fn an_honest_chain_never_credits_past_a_claim() {
             let earnings: Vec<(u16, u64)> =
                 (1..=20).map(|n| (n, random.amount() >> 6)).filter(|(_, e)| *e > 0).collect();
             let price = [1_000_000_000, 4_544_000_000, 1, 999_999_999_999][round as usize % 4];
-            let pool = Pool::new(sn46_types::epoch::PoolInputs {
+            // Only pools whose value fits can be published (a saturated one does not read back),
+            // so oversized draws are shrunk until they fit.
+            let mut inputs = sn46_types::epoch::PoolInputs {
                 alpha_rao: random.amount() >> 2,
                 units_per_alpha: price,
-            });
+            };
+            while Pool::try_new(inputs).is_err() {
+                inputs.alpha_rao >>= 1;
+            }
+            let pool = Pool::new(inputs);
             world.run(pool, &earnings, &mut honest);
         }
         assert_eq!(world.excess, 0, "the row itself never pays past a claim");
