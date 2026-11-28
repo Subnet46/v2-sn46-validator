@@ -672,3 +672,24 @@ fn settling_refuses_standings_that_are_not_the_summarys() {
         );
     }
 }
+
+#[test]
+fn rate_cards_are_bounded_and_name_each_model_and_version_once() {
+    // V6: model lines look their card up by (model, version); two cards for one key would make
+    // the bound depend on which is found first.
+    let graph = metagraph(&[1, 2, 3]);
+    let mut rates = rate_cards();
+    rates.push(rates[0]);
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::DuplicateRate));
+    let summary = built(Yuma, 500_000_000).summary;
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::DuplicateRate));
+    let many: Vec<RateCard> = (0..=sn46_payout::RATES_MAX as u32)
+        .map(|v| {
+            let card = rate_cards()[0];
+            RateCard::new(RateVersion::new(v), card.model(), *card.price(), *card.payout()).unwrap()
+        })
+        .collect();
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &many);
+    assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::TooManyRates));
+}

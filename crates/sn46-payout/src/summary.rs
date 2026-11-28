@@ -15,7 +15,7 @@ use sn46_types::epoch::{
     ConsensusMode, Credited, EpochSummary, MinerLine, ModelLine, Pool, PoolInputs,
     SUMMARY_BYTES_MAX, SUMMARY_LINES_MAX, TopUp, Watermarks,
 };
-use sn46_types::ids::{EpochId, Hotkey, Uid};
+use sn46_types::ids::{EpochId, Hotkey, Model, RateVersion, Uid};
 use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::carry::{Carried, CarryError, CarryInputs, PoolSplit, carry, entitlement};
@@ -23,7 +23,7 @@ use crate::chain::value;
 use sn46_types::epoch::WeightRow;
 
 use crate::row::{Claim, RowInputs, pool_value, row_from_claims};
-use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX};
+use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX, RATES_MAX};
 
 /// One registered hotkey as the chain has it when the row is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub struct Context<'a> {
     /// Must be held by a hotkey of the owner's coldkey in `metagraph`.
     pub burn_uid: Uid,
     pub metagraph: &'a Metagraph,
-    /// Every rate card a model line may cite.
+    /// Every rate card a model line may cite, one per (model, version), at most `RATES_MAX`.
     pub rates: &'a [RateCard],
 }
 
@@ -165,6 +165,10 @@ pub enum SummaryError {
     BurnUid,
     #[error("the burn UID is not held by the owner's coldkey")]
     BurnUidNotOwner,
+    #[error("more rate cards than an epoch may cite")]
+    TooManyRates,
+    #[error("two rate cards for one model and version")]
+    DuplicateRate,
     #[error("not the top-ups that were paid")]
     TopUps,
     #[error("a hotkey has two top-ups")]
@@ -364,10 +368,11 @@ struct Evaluated {
 fn evaluate(summary: &EpochSummary, context: &Context<'_>) -> Result<Evaluated, SummaryError> {
     check_header(summary, context)?;
     check_order(summary)?;
+    let rates = rate_table(context.rates)?;
     let mut standings = Vec::with_capacity(summary.miners.len());
     let mut claims = Vec::with_capacity(summary.miners.len());
     for (index, line) in summary.miners.iter().enumerate() {
-        let standing = check_line(index, line, context.metagraph, context.burn_uid, context.rates)?;
+        let standing = check_line(index, line, context.metagraph, context.burn_uid, &rates)?;
         if standing == Standing::Payable {
             claims.push(Claim { uid: line.uid, amount: line.claim });
         }
@@ -402,6 +407,25 @@ fn recompute(summary: &EpochSummary, context: &Context<'_>) -> Result<Audited, S
     let row = row_of(context, &claims)?;
     debug_assert_eq!(row.burn().0, context.burn_uid);
     Ok(Audited { row, standings })
+}
+
+/// The rate cards sorted by (model, version) for lookup; refused when there are too many or two
+/// share a key (overnight review V6: the lookup was a scan per model line, over any number).
+fn rate_table(rates: &[RateCard]) -> Result<Vec<RateCard>, SummaryError> {
+    if rates.len() > RATES_MAX {
+        return Err(SummaryError::TooManyRates);
+    }
+    let mut table = rates.to_vec();
+    table.sort_unstable_by_key(rate_key);
+    if !table.is_sorted_by(|a, b| rate_key(a) < rate_key(b)) {
+        return Err(SummaryError::DuplicateRate);
+    }
+    debug_assert_eq!(table.len(), rates.len());
+    Ok(table)
+}
+
+fn rate_key(card: &RateCard) -> (Model, RateVersion) {
+    (card.model(), card.version())
 }
 
 fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), SummaryError> {
@@ -505,8 +529,10 @@ fn check_line(
     Ok(Standing::Payable)
 }
 
-/// The model lines of one miner: ordered, each within its rate card. Returns their sum.
+/// The model lines of one miner: ordered, each within its rate card (`rates` from
+/// `rate_table`). Returns their sum.
 fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Owed, SummaryError> {
+    debug_assert!(rates.is_sorted_by(|a, b| rate_key(a) < rate_key(b)));
     if line.models.len() > MODEL_LINES_MAX {
         return Err(SummaryError::TooManyModelLines { line: index });
     }
@@ -519,7 +545,8 @@ fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Ow
             return Err(SummaryError::NoRequests { line: index });
         }
         let tokens = model.tokens;
-        let card = rates.iter().find(|c| c.model() == model.model && c.version() == model.rate);
+        let found = rates.binary_search_by_key(&(model.model, model.rate), rate_key);
+        let card = found.ok().and_then(|at| rates.get(at));
         let card = card.ok_or(SummaryError::UnknownRate { line: index })?;
         if model.owed > card.payout().priced(tokens) {
             return Err(SummaryError::OwedAboveRate { line: index });

@@ -43,7 +43,12 @@ pub const LINES_MAX: usize = sn46_types::epoch::SUMMARY_LINES_MAX;
 /// parser's bound.
 pub const MODEL_LINES_MAX: usize = sn46_types::epoch::SUMMARY_MODEL_LINES_MAX;
 
+/// The most rate cards one epoch may cite: every model times every rate version still owed. A
+/// bound, so the lookup table a summary is checked against stays small.
+pub const RATES_MAX: usize = 4_096;
+
 sn46_types::static_check!(PAYEES_MAX < WEIGHT_MAX as usize, "the rounding residue fits a weight");
+sn46_types::static_check!(RATES_MAX >= MODEL_LINES_MAX, "one miner's lines can each cite a card");
 sn46_types::static_check!(LINES_MAX >= PAYEES_MAX, "every registered hotkey can have a line");
 sn46_types::static_check!(
     sn46_types::epoch::WEIGHT_SUM == WEIGHT_MAX as u32,
