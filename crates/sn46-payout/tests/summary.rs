@@ -629,3 +629,30 @@ fn the_burn_uid_must_be_held_by_a_hotkey_of_the_owner_coldkey() {
         assert_eq!(row, sn46_types::epoch::WeightRow::all_burn(mode, uid(0)));
     }
 }
+
+#[test]
+fn the_next_summary_must_cover_the_ledger_rows_right_after_the_last() {
+    // V2: a next summary whose watermarks overlap the last pays rows twice; one that leaves a
+    // gap never pays the rows in it.
+    let first = built(Yuma, 500_000_000);
+    let mut settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[])).unwrap();
+    assert_eq!(settled.watermarks, first.summary.watermarks);
+    settled.watermarks = Watermarks::new(0, 10).unwrap();
+    let mut next = first.summary.clone();
+    next.claim_epoch = epoch(2);
+    next.pay_epoch = epoch(3);
+    for line in &mut next.miners {
+        line.balance_before = settled.balance_of(&line.hotkey);
+    }
+    let link = |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, next });
+    for (from, to, want) in [
+        (10, 10, Ok(())),
+        (10, 20, Ok(())),
+        (5, 20, Err(LinkError::Watermarks)),
+        (0, 20, Err(LinkError::Watermarks)),
+        (11, 20, Err(LinkError::Watermarks)),
+    ] {
+        next.watermarks = Watermarks::new(from, to).unwrap();
+        assert_eq!(link(&next), want, "({from}, {to}]");
+    }
+}

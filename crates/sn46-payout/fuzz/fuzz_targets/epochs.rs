@@ -156,7 +156,8 @@ fn run_epoch(
     let ctx = Context {
         epoch: epoch(round),
         pay_epoch: epoch(round + 1),
-        watermarks: Watermarks::new(0, 0).unwrap(),
+        // Round r covers ledger rows (10 r, 10 r + 10]: each starts where the last ended.
+        watermarks: Watermarks::new(round * 10, round * 10 + 10).unwrap(),
         top_ups: &books.top_ups,
         mode,
         previous: [round as u8; 32],
@@ -302,6 +303,13 @@ fn tampered_links_are_refused(link: &LinkInputs<'_>, round: u64) {
         audit_link(&LinkInputs { next: &nudged, ..*link }),
         Err(LinkError::Balance { line: at })
     );
+    // Rows paid twice or never: watermarks that overlap the last epoch's or leave a gap.
+    let mut shifted = link.next.clone();
+    let (from, to) = (shifted.watermarks.from_seq(), shifted.watermarks.to_seq());
+    for from in [from.wrapping_sub(1), from.wrapping_add(1)] {
+        shifted.watermarks = Watermarks::new(from, to.max(from)).unwrap();
+        assert_eq!(audit_link(&LinkInputs { next: &shifted, ..*link }), Err(LinkError::Watermarks));
+    }
     let mut dropped = link.next.clone();
     let gone = dropped.miners.remove(at);
     let refused = audit_link(&LinkInputs { next: &dropped, ..*link });

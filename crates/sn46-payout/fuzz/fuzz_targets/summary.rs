@@ -350,7 +350,8 @@ fn earlier(summary: &EpochSummary) -> Settlement {
             },
         })
         .collect();
-    Settlement { epoch: epoch(0), lines, stray_alpha_rao: 0 }
+    let watermarks = Watermarks::new(0, summary.watermarks.from_seq()).expect("ascending");
+    Settlement { epoch: epoch(0), watermarks, lines, stray_alpha_rao: 0 }
 }
 
 /// An accepted mutant must be one of the harmless kinds, and harmless.

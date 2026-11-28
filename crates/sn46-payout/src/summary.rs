@@ -547,6 +547,8 @@ pub struct SettledLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub epoch: EpochId,
+    /// The ledger rows the settled summary covered: the next must start where these end.
+    pub watermarks: Watermarks,
     /// One per line of the summary, same order.
     pub lines: Vec<SettledLine>,
     /// Alpha credited to hotkeys the summary has no line for. Not ours to account for, but worth
@@ -578,6 +580,7 @@ impl Settlement {
     }
     pub fn debug_check(&self, summary: &EpochSummary) {
         debug_assert_eq!(self.epoch, summary.claim_epoch);
+        debug_assert_eq!(self.watermarks, summary.watermarks);
         debug_assert_eq!(self.lines.len(), summary.miners.len());
         for (settled, line) in self.lines.iter().zip(&summary.miners) {
             debug_assert_eq!(settled.hotkey, line.hotkey);
@@ -634,6 +637,7 @@ pub fn settle_epoch(
     let all = credits.iter().fold(0u64, |sum, (_, rao)| sum.saturating_add(*rao));
     let settlement = Settlement {
         epoch: summary.claim_epoch,
+        watermarks: summary.watermarks,
         lines,
         stray_alpha_rao: all.saturating_sub(matched),
     };
@@ -667,6 +671,8 @@ pub struct LinkInputs<'a> {
 pub enum LinkError {
     #[error("the next summary is not for a later epoch of the same subnet")]
     Epoch,
+    #[error("the next summary's ledger rows do not start where the earlier one's ended")]
+    Watermarks,
     #[error("a hotkey has two lines in the next summary: it never passed an audit")]
     DuplicateHotkey,
     #[error("a hotkey has two lines in the settlement: it did not come from `settle_epoch`")]
@@ -690,6 +696,11 @@ pub fn audit_link(inputs: &LinkInputs<'_>) -> Result<(), LinkError> {
     let LinkInputs { settlement, next } = *inputs;
     if !next.claim_epoch.follows(&settlement.epoch) {
         return Err(LinkError::Epoch);
+    }
+    // Overlapping rows would be paid twice, a gap never (overnight review V2). The epochs may
+    // skip: a validator that was down closes the next epoch over every row since.
+    if !next.watermarks.follows(&settlement.watermarks) {
+        return Err(LinkError::Watermarks);
     }
     if has_duplicate_hotkeys(next) {
         // Two lines for one hotkey could each "find" the same balance and hide a dropped one.
