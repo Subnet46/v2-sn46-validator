@@ -656,3 +656,19 @@ fn the_next_summary_must_cover_the_ledger_rows_right_after_the_last() {
         assert_eq!(link(&next), want, "({from}, {to}]");
     }
 }
+
+#[test]
+fn settling_refuses_standings_that_are_not_the_summarys() {
+    // V3: the caller's standings decide who is entitled; ones that differ from the audited
+    // summary's own would settle a deregistered miner as paid, or a paid one as owed nothing.
+    let b = built(Null, 500_000_000);
+    for (line, forged) in [(0, Standing::Deregistered), (1, Standing::OwnerColdkey)] {
+        let mut standings = b.standings.clone();
+        assert_ne!(standings[line], forged);
+        standings[line] = forged;
+        assert_eq!(
+            settle_epoch(&b.summary, &standings, &credits(1, &[])),
+            Err(SettleError::Standings)
+        );
+    }
+}

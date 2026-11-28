@@ -560,7 +560,7 @@ pub struct Settlement {
 pub enum SettleError {
     #[error("the credits are for another epoch")]
     Epoch,
-    #[error("not one standing per line")]
+    #[error("not the standings the summary's lines carry")]
     Standings,
     #[error("more credits than a subnet has UIDs")]
     TooManyCredits,
@@ -591,7 +591,8 @@ impl Settlement {
 }
 
 /// Settles an audited summary against the chain's credits. `standings` are the ones `audit` (or
-/// `build_summary`) returned for this summary.
+/// `build_summary`) returned for this summary, and must be the ones its lines carry: who is
+/// entitled is never the caller's to change (overnight review V3).
 pub fn settle_epoch(
     summary: &EpochSummary,
     standings: &[Standing],
@@ -600,7 +601,9 @@ pub fn settle_epoch(
     if credited.epoch() != summary.claim_epoch {
         return Err(SettleError::Epoch);
     }
-    if standings.len() != summary.miners.len() {
+    if standings.len() != summary.miners.len()
+        || summary.miners.iter().zip(standings).any(|(line, standing)| line.standing != *standing)
+    {
         return Err(SettleError::Standings);
     }
     if has_duplicate_hotkeys(summary) {
