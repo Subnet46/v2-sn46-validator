@@ -175,6 +175,13 @@ fn metagraph(input: &Input) -> (Metagraph, BTreeMap<u16, (u16, bool)>) {
         by_hotkey.insert(h, (u, *owner));
         taken.insert(u, h);
     }
+    // Mostly, an owner hotkey (47: no miner or mutation uses it) holds the burn UID, as on chain;
+    // with the top bit of `burn_uid` set, whatever `registered` says, so a burn UID that is not
+    // the owner's is refused (overnight review V1).
+    let burn = u16::from(input.burn_uid % 48);
+    if input.burn_uid < 128 && !taken.contains_key(&burn) {
+        by_hotkey.insert(47, (burn, true));
+    }
     let payees = by_hotkey
         .iter()
         .map(|(h, (u, owner))| Payee { hotkey: hotkey(*h), uid: uid(*u), owner_coldkey: *owner })
@@ -410,6 +417,12 @@ fuzz_target!(|input: Input| {
         metagraph: &graph,
         rates: &rates,
     };
+    if !graph.owner_holds(uid(burn_uid)) {
+        // Before anything else in the header that can fail here: the burn UID pays whoever
+        // holds it, so a summary for one not held by the owner is never built.
+        assert_eq!(build_summary(&ctx, miners), Err(SummaryError::BurnUidNotOwner));
+        return;
+    }
     if Pool::try_new(PoolInputs { alpha_rao, units_per_alpha }).is_err() {
         // A pool that saturated cannot be read back from its inputs: never published.
         let got = build_summary(&ctx, miners);

@@ -11,7 +11,7 @@ use sn46_payout::carry::CarryError;
 use sn46_payout::chain::realised;
 use sn46_payout::summary::{
     BuiltEpoch, Context, LinkError, LinkInputs, Metagraph, MetagraphError, MinerInput, Payee,
-    SettleError, Standing, SummaryError, audit, audit_link, build_summary, settle_epoch,
+    SettleError, Standing, SummaryError, audit, audit_link, build_summary, burn_row, settle_epoch,
 };
 use sn46_types::epoch::ConsensusMode::{Null, Yuma};
 use sn46_types::epoch::{
@@ -131,6 +131,7 @@ fn a_hotkey_that_registered_again_is_paid_at_its_new_uid() {
     let graph = Metagraph::new(vec![
         Payee { hotkey: hotkey(1), uid: uid(200), owner_coldkey: false },
         Payee { hotkey: hotkey(2), uid: uid(2), owner_coldkey: false },
+        Payee { hotkey: hotkey(0), uid: uid(0), owner_coldkey: true },
     ])
     .unwrap();
     let ctx = context(1, Yuma, pool_of(20_000_000_000), &graph, &rates);
@@ -147,7 +148,9 @@ fn hotkeys_of_the_owner_coldkey_and_the_burn_uid_are_never_paid() {
     let graph = Metagraph::new(vec![
         Payee { hotkey: hotkey(1), uid: uid(1), owner_coldkey: true },
         Payee { hotkey: hotkey(2), uid: uid(2), owner_coldkey: false },
-        Payee { hotkey: hotkey(3), uid: uid(3), owner_coldkey: false },
+        // The burn UID is held by the owner too (V1): one owner hotkey burns, the other is kept
+        // out because it is the owner's.
+        Payee { hotkey: hotkey(3), uid: uid(3), owner_coldkey: true },
     ])
     .unwrap();
     for mode in MODES {
@@ -603,4 +606,26 @@ fn retoken(line: &mut sn46_types::epoch::ModelLine, change: impl FnOnce(&mut Tok
     let mut counts = TokenCounts::from(line.tokens);
     change(&mut counts);
     line.tokens = Tokens::new(counts).unwrap();
+}
+
+// ------------------------------------------------------------------ overnight review, 28 Nov
+
+#[test]
+fn the_burn_uid_must_be_held_by_a_hotkey_of_the_owner_coldkey() {
+    // V1: the burn weight goes to whoever holds the burn UID. A context naming an ordinary
+    // miner's UID would pay that miner most of the pool, and the all-burn row all of it.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        for burn in [3, 9] {
+            let ctx =
+                Context { burn_uid: uid(burn), ..context(1, mode, pool_of(1), &graph, &rates) };
+            assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::BurnUidNotOwner));
+            let mut summary = built(mode, 1).summary;
+            summary.burn_uid = uid(burn);
+            assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::BurnUidNotOwner));
+            assert_eq!(burn_row(mode, uid(burn), &graph), Err(SummaryError::BurnUidNotOwner));
+        }
+        let row = burn_row(mode, uid(0), &graph).unwrap();
+        assert_eq!(row, sn46_types::epoch::WeightRow::all_burn(mode, uid(0)));
+    }
 }

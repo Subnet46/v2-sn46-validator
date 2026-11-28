@@ -77,6 +77,31 @@ impl Metagraph {
         let found = self.payees.binary_search_by_key(hotkey, |payee| payee.hotkey);
         found.ok().and_then(|at| self.payees.get(at)).copied()
     }
+    /// The hotkey holding `uid`, if any. A scan: called once per summary, not per line.
+    pub fn holder(&self, uid: Uid) -> Option<Payee> {
+        self.payees.iter().find(|payee| payee.uid == uid).copied()
+    }
+    /// True when a hotkey of the owner's coldkey holds `uid`: the only UID whose weight the chain
+    /// burns. Any other "burn UID" would pay whoever holds it (overnight review V1).
+    pub fn owner_holds(&self, uid: Uid) -> bool {
+        self.holder(uid).is_some_and(|payee| payee.owner_coldkey)
+    }
+}
+
+/// The all-burn row, for when no audited row may be sent: refused unless the owner holds
+/// `burn_uid`, so even the fallback cannot misdirect the pool.
+pub fn burn_row(
+    mode: ConsensusMode,
+    burn_uid: Uid,
+    metagraph: &Metagraph,
+) -> Result<WeightRow, SummaryError> {
+    if !metagraph.owner_holds(burn_uid) {
+        return Err(SummaryError::BurnUidNotOwner);
+    }
+    let row = WeightRow::all_burn(mode, burn_uid);
+    debug_assert!(row.entries().is_empty());
+    debug_assert_eq!(row.burn(), (burn_uid, crate::WEIGHT_MAX));
+    Ok(row)
 }
 
 /// Everything about an epoch that does not come from our own ledger. An auditor reads these from
@@ -95,6 +120,7 @@ pub struct Context<'a> {
     /// Digest of the previous summary's signed bytes; all zero for the first.
     pub previous: [u8; 32],
     pub pool: Pool,
+    /// Must be held by a hotkey of the owner's coldkey in `metagraph`.
     pub burn_uid: Uid,
     pub metagraph: &'a Metagraph,
     /// Every rate card a model line may cite.
@@ -137,6 +163,8 @@ pub enum SummaryError {
     Watermarks,
     #[error("not the burn UID")]
     BurnUid,
+    #[error("the burn UID is not held by the owner's coldkey")]
+    BurnUidNotOwner,
     #[error("not the top-ups that were paid")]
     TopUps,
     #[error("a hotkey has two top-ups")]
@@ -359,6 +387,7 @@ fn row_of(context: &Context<'_>, claims: &[Claim]) -> Result<WeightRow, SummaryE
     debug_assert!(claims.len() <= PAYEES_MAX);
     let built = row_from_claims(&inputs).map_err(|_| SummaryError::TooManyLines)?;
     debug_assert!(built.excluded.is_empty(), "payable lines have distinct UIDs, none the burn's");
+    debug_assert!(context.metagraph.owner_holds(built.row.burn().0), "checked in the header");
     Ok(built.row)
 }
 
@@ -390,6 +419,9 @@ fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), Sum
     }
     if summary.burn_uid != context.burn_uid {
         return Err(SummaryError::BurnUid);
+    }
+    if !context.metagraph.owner_holds(context.burn_uid) {
+        return Err(SummaryError::BurnUidNotOwner);
     }
     let mut paid = context.top_ups.to_vec();
     paid.sort_unstable_by_key(|t| t.hotkey);
