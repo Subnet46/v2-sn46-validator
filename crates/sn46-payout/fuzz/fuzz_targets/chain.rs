@@ -3,8 +3,8 @@
 //! equals `round(w x 65,535 / largest)` (halves up) in big integers, and is the identity on its
 //! own output; apportioning never pays out more than the pool, leaves less than one unit per
 //! entry as dust, equals `floor(pool x w / sum)` in big integers, and is `None` exactly for an
-//! empty or all-zero row. And `WeightRow::new` accepts any weights exactly when they are a row for
-//! the mode (Yuma: largest is 65,535; Null: sum is 65,535).
+//! empty or all-zero row. And `WeightRow::for_mode` accepts any weights exactly when their largest
+//! entry is 65,535, in both modes (P1).
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use num_bigint::BigUint;
@@ -24,16 +24,10 @@ fn as_pay_row(pool: u64, weights: &[u16]) {
     let paying = miners.iter().filter(|w| **w > 0).count();
     for mode in [ConsensusMode::Yuma, ConsensusMode::Null] {
         let made = WeightRow::for_mode(mode, entries.clone(), (Uid::new(u16::MAX), *burn));
-        let fits = match mode {
-            ConsensusMode::Yuma => largest == u16::MAX,
-            ConsensusMode::Null => sum == 65_535,
-        };
         let want = if paying > 4_096 {
             Some(RowError::TooManyEntries)
-        } else if !fits && mode == ConsensusMode::Yuma {
+        } else if largest != u16::MAX {
             Some(RowError::NotMaxUpscaled)
-        } else if !fits {
-            Some(RowError::Sum)
         } else {
             None
         };

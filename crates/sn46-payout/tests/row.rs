@@ -5,13 +5,22 @@
 
 mod common;
 
-use common::{Lcg, MODES, TOP, build, claims, owed, pool_of, uid, weights};
+use common::{Lcg, MODES, TOP, build, claims, distinct, owed, pool_of, uid, weights};
 use sn46_payout::PAYEES_MAX;
 use sn46_payout::chain::{Submitted, apportion, max_upscale, realised, realised_raw, value};
 use sn46_payout::row::{BuildError, Exclusion, RowInputs, pool_value, row_from_claims};
 use sn46_types::epoch::ConsensusMode::{Null, Yuma};
-use sn46_types::epoch::{Pool, PoolInputs, RowError, RowShape, WeightRow};
+use sn46_types::epoch::{Pool, PoolInputs, RowError, WeightRow};
 use sn46_types::units::Units;
+
+/// The row for both modes: since P1 they are the same row, labelled differently. Returns it.
+fn same_in_both_modes(pool: Pool, burn: u16, list: &[(u16, u64)]) -> sn46_payout::row::Built {
+    let null = build(Null, pool, burn, list);
+    let yuma = build(Yuma, pool, burn, list);
+    assert_eq!((null.row.entries(), null.row.burn()), (yuma.row.entries(), yuma.row.burn()));
+    assert_eq!((null.row.mode(), yuma.row.mode()), (Null, Yuma));
+    yuma
+}
 
 // ------------------------------------------------------------------ how many payees
 
@@ -35,11 +44,8 @@ fn claims_of_zero_are_the_all_burn_row() {
 
 #[test]
 fn one_payee_owed_a_tenth_of_the_pool() {
-    // Null: 10/100 of 65,535, rounded down; the burn takes the rest.
-    let null = build(Null, pool_of(100), 0, &[(7, 10)]);
-    assert_eq!((weights(&null, &[7]), null.row.burn().1), (vec![6_553], 58_982));
-    // Yuma: the burn is the largest entry, so it is 65,535 and the miner is 1/9 of it.
-    let yuma = build(Yuma, pool_of(100), 0, &[(7, 10)]);
+    // The burn is the largest entry, so it is 65,535 and the miner is 1/9 of it (both modes, P1).
+    let yuma = same_in_both_modes(pool_of(100), 0, &[(7, 10)]);
     assert_eq!((weights(&yuma, &[7]), yuma.row.burn().1), (vec![7_281], TOP));
     assert_eq!(realised(&yuma.row, 100).paid_to(uid(7)), 9, "one weight step short of 10");
 }
@@ -61,17 +67,10 @@ fn equal_claims(count: u16, each: u64) -> Vec<(u16, u64)> {
 fn payees_255_256_and_4096_with_equal_claims_and_a_short_pool() {
     for count in [255u16, 256, 4_096] {
         let list = equal_claims(count, 1_000_000);
-        // Yuma: every miner is the largest entry.
-        let yuma = build(Yuma, pool_of(77_777), 0, &list);
-        assert!(yuma.row.entries().iter().all(|(_, w)| *w == TOP));
-        assert_eq!(yuma.row.burn().1, 0);
-        // Null: 65,535 does not divide evenly; the residue goes to the lowest UIDs, one each.
-        let null = build(Null, pool_of(77_777), 0, &list);
-        let (floor, extra) = (65_535 / count, 65_535 % count);
-        for (u, w) in null.row.entries() {
-            assert_eq!(*w, if u.get() <= extra { floor + 1 } else { floor }, "uid {u:?}");
-        }
-        assert_eq!(null.row.burn().1, 0, "a short pool burns nothing");
+        // Every miner is the largest entry, in both modes (P1); a short pool burns nothing.
+        let row = same_in_both_modes(pool_of(77_777), 0, &list);
+        assert!(row.row.entries().iter().all(|(_, w)| *w == TOP));
+        assert_eq!(row.row.burn().1, 0);
     }
 }
 
@@ -79,12 +78,9 @@ fn payees_255_256_and_4096_with_equal_claims_and_a_short_pool() {
 fn payees_4096_with_equal_claims_and_a_rich_pool() {
     let list = equal_claims(4_096, 1_000_000);
     let pool = pool_of(4_096 * 1_000_000 * 4);
-    // Null: each is owed 1/16384 of the pool: 3 weights of 65,535, paying 3/4 of the claim...
-    let null = build(Null, pool, 0, &list);
-    assert!(null.row.entries().iter().all(|(_, w)| *w == 3));
-    assert_eq!(realised(&null.row, pool.alpha_rao()).paid_to(uid(1)), 750_011);
-    // ...Yuma: the burn (3/4 of the pool) is 65,535 and each miner 5 of it: 15/16 of the claim.
-    let yuma = build(Yuma, pool, 0, &list);
+    // The burn (3/4 of the pool) is 65,535 and each miner 5 of it: 15/16 of the claim. (Before
+    // P1 a Null row summing to 65,535 gave each 3 weights: 3/4 of the claim.)
+    let yuma = same_in_both_modes(pool, 0, &list);
     assert_eq!(yuma.row.burn().1, TOP);
     assert!(yuma.row.entries().iter().all(|(_, w)| *w == 5));
     assert_eq!(realised(&yuma.row, pool.alpha_rao()).paid_to(uid(1)), 952_392);
@@ -106,8 +102,7 @@ fn more_than_4096_claims_is_refused_not_truncated() {
 fn three_equal_claims_split_a_short_pool_exactly() {
     for mode in MODES {
         let built = build(mode, pool_of(100), 0, &[(1, 50), (2, 50), (3, 50)]);
-        let each = if mode == Yuma { TOP } else { 21_845 };
-        assert_eq!(weights(&built, &[1, 2, 3]), vec![each; 3]);
+        assert_eq!(weights(&built, &[1, 2, 3]), vec![TOP; 3]);
         assert_eq!(built.row.burn().1, 0);
         assert_eq!(realised(&built.row, 100).paid_to(uid(2)), 33);
     }
@@ -117,11 +112,9 @@ fn three_equal_claims_split_a_short_pool_exactly() {
 fn one_claim_dwarfs_the_rest() {
     // The whale takes the row; the others are below one weight step and wait.
     let list = [(1, u64::MAX), (2, 1), (3, 1)];
-    let null = build(Null, pool_of(1_000_000_000_000), 0, &list);
-    assert_eq!((weights(&null, &[1, 2, 3]), null.row.burn().1), (vec![TOP, 0, 0], 0));
-    // Yuma: the row sums to 65,536. The whale cannot go past the top weight and the others may
-    // not be given a weight worth more than their claim, so one weight burns.
-    let yuma = build(Yuma, pool_of(1_000_000_000_000), 0, &list);
+    // The row sums to 65,536. The whale cannot go past the top weight and the others may not be
+    // given a weight worth more than their claim, so one weight burns (both modes, P1).
+    let yuma = same_in_both_modes(pool_of(1_000_000_000_000), 0, &list);
     assert_eq!((weights(&yuma, &[1, 2, 3]), yuma.row.burn().1), (vec![TOP, 0, 0], 1));
     // Two whales at the very top of the range do not overflow anything.
     for mode in MODES {
@@ -143,8 +136,7 @@ fn huge_claims_against_a_pool_of_one_unit() {
     // A valid row that pays nobody anything: one unit cannot be split.
     for mode in MODES {
         let built = build(mode, pool_of(1), 0, &[(1, u64::MAX), (2, u64::MAX), (3, u64::MAX)]);
-        let each = if mode == Yuma { TOP } else { 21_845 };
-        assert_eq!(weights(&built, &[1, 2, 3]), vec![each; 3]);
+        assert_eq!(weights(&built, &[1, 2, 3]), vec![TOP; 3]);
         let paid = realised(&built.row, 1);
         assert_eq!((paid.paid_to(uid(1)), paid.burned, paid.dust), (0, 0, 1));
     }
@@ -169,39 +161,26 @@ fn a_pool_worth_nothing_is_all_burn_even_with_claims() {
 
 #[test]
 fn total_claims_one_under_equal_to_and_one_over_the_pool() {
-    // Null. Equal: no burn share, but the two lost fractions burn (2 weights of 65,535).
-    let equal = build(Null, pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 334)]);
-    assert_eq!(
-        (weights(&equal, &[1, 2, 3]), equal.row.burn().1),
-        (vec![21_823, 21_823, 21_888], 1)
-    );
-    // One under: one unit of 1,000 is the burn's share.
-    let under = build(Null, pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 333)]);
-    assert_eq!((weights(&under, &[1, 2, 3]), under.row.burn().1), (vec![21_823; 3], 66));
-    // One over: the pool is short, so the lost fractions are handed back, never past a claim.
-    let over = build(Null, pool_of(1_000), 0, &[(1, 334), (2, 334), (3, 333)]);
-    assert_eq!((weights(&over, &[1, 2, 3]), over.row.burn().1), (vec![21_867, 21_867, 21_801], 0));
-    // Yuma, same three. The largest claim is 65,535 in each.
-    let equal = build(Yuma, pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 334)]);
+    // The largest claim is 65,535 in each, in both modes (P1). Equal: no burn share, but the
+    // lost fractions burn. One under: one unit of 1,000 is the burn's share. One over: the pool
+    // is short, so the lost fractions are handed back, never past a claim.
+    let equal = same_in_both_modes(pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 334)]);
     assert_eq!((weights(&equal, &[1, 2, 3]), equal.row.burn().1), (vec![65_338, 65_338, TOP], 2));
-    let under = build(Yuma, pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 333)]);
+    let under = same_in_both_modes(pool_of(1_000), 0, &[(1, 333), (2, 333), (3, 333)]);
     assert_eq!((weights(&under, &[1, 2, 3]), under.row.burn().1), (vec![TOP; 3], 197));
-    let over = build(Yuma, pool_of(1_000), 0, &[(1, 334), (2, 334), (3, 333)]);
+    let over = same_in_both_modes(pool_of(1_000), 0, &[(1, 334), (2, 334), (3, 333)]);
     assert_eq!((weights(&over, &[1, 2, 3]), over.row.burn().1), (vec![TOP, TOP, 65_339], 0));
 }
 
 #[test]
 fn every_weight_rounding_to_zero_is_all_burn_never_empty() {
-    // Null: a claim gets a weight only from pool / 65,535 upward.
+    // The step is one 65,535th of the burn, which is a little less than the pool (both modes).
     let pool = pool_of(65_535 * 1_000);
-    let null = build(Null, pool, 0, &[(1, 999), (2, 999), (3, 1)]);
-    assert_eq!(null.row, WeightRow::all_burn(Null, uid(0)));
-    let null = build(Null, pool, 0, &[(1, 999), (2, 1_000), (3, 1)]);
-    assert_eq!(null.row.entries(), &[(uid(2), 1)]);
-    // Yuma: the step is one 65,535th of the burn, which is a little less than the pool.
-    let yuma = build(Yuma, pool, 0, &[(1, 999), (2, 999), (3, 1)]);
-    assert_eq!(yuma.row, WeightRow::all_burn(Yuma, uid(0)));
-    let yuma = build(Yuma, pool, 0, &[(1, 999), (2, 1_000), (3, 1)]);
+    for mode in MODES {
+        let all = build(mode, pool, 0, &[(1, 999), (2, 999), (3, 1)]);
+        assert_eq!(all.row, WeightRow::all_burn(mode, uid(0)));
+    }
+    let yuma = same_in_both_modes(pool, 0, &[(1, 999), (2, 1_000), (3, 1)]);
     assert_eq!(yuma.row.entries(), &[(uid(2), 1)]);
     assert_eq!(yuma.row.burn().1, TOP);
 }
@@ -224,21 +203,17 @@ fn a_claim_for_the_burn_uid_is_kept_out_of_the_row() {
 }
 
 #[test]
-fn a_uid_claimed_twice_is_paid_for_neither_claim() {
+fn a_uid_claimed_twice_is_refused_not_guessed() {
+    // P9: one UID has one hotkey on chain, so two claims for it mean the caller built them wrong.
     for mode in MODES {
-        let built = build(mode, pool_of(1_000), 0, &[(3, 100), (4, 200), (3, 50), (3, 0)]);
-        assert_eq!(built.row.entries().len(), 1);
-        assert_eq!(built.row.weight_of(uid(3)), 0);
-        let reasons: Vec<_> = built.excluded.iter().map(|out| (out.claim, out.reason)).collect();
-        let c = claims(&[(3, 0), (3, 50), (3, 100)]);
-        assert_eq!(
-            reasons,
-            c.into_iter().map(|c| (c, Exclusion::DuplicateUid)).collect::<Vec<_>>()
-        );
+        let list = claims(&[(3, 100), (4, 200), (3, 50), (3, 0)]);
+        let inputs = RowInputs { mode, pool: pool_of(1_000), burn_uid: uid(0), claims: &list };
+        assert_eq!(row_from_claims(&inputs), Err(BuildError::DuplicateUid));
     }
-    // Twice the burn UID: it is the burn rule that applies.
+    // Twice the burn UID: it is the burn rule that applies, both are kept out.
     let built = build(Null, pool_of(1_000), 3, &[(3, 100), (3, 100)]);
     assert!(built.excluded.iter().all(|out| out.reason == Exclusion::BurnUid));
+    assert_eq!(built.excluded.len(), 2);
 }
 
 // ------------------------------------------------------------------ Yuma: who is the largest
@@ -309,18 +284,18 @@ fn the_chain_rescale_as_observed_in_experiment_b() {
 
 #[test]
 fn a_row_summing_to_65535_submitted_under_yuma_pays_past_a_claim() {
-    // Why Yuma rows are built max-upscaled. The pool is 65,535 x 1,000, so one Null weight pays
-    // exactly 1,000 and this Null row is exact: 43,690 / 1 / 21,844.
-    let pool = pool_of(65_535_000);
-    let null = build(Null, pool, 0, &[(1, 43_690_000), (2, 1_000)]);
-    assert_eq!((weights(&null, &[1, 2]), null.row.burn().1), (vec![43_690, 1], 21_844));
-    assert_eq!(realised(&null.row, 65_535_000).paid_to(uid(2)), 1_000);
-    // Under Yuma the chain rescales by 1.5 and rounds 1.5 up to 2: a third too much.
-    let as_yuma = Submitted { mode: Yuma, entries: null.row.entries(), burn: null.row.burn() };
+    // Why rows are built max-upscaled. The pool is 65,535 x 1,000, so in a row summing to 65,535
+    // one weight pays exactly 1,000: 43,690 / 1 / 21,844 is exact when stored as sent...
+    let entries = [(uid(1), 43_690), (uid(2), 1)];
+    let raw = Submitted { mode: Null, entries: &entries, burn: (uid(0), 21_844) };
+    assert_eq!(realised_raw(&raw, 65_535_000).unwrap().paid_to(uid(2)), 1_000);
+    // ...but under Yuma the chain rescales by 1.5 and rounds 1.5 up to 2: a third too much.
+    let as_yuma = Submitted { mode: Yuma, entries: &entries, burn: (uid(0), 21_844) };
     assert_eq!(realised_raw(&as_yuma, 65_535_000).unwrap().paid_to(uid(2)), 1_333);
     // The Yuma row for the same claims holds the line. Its weight step is 666 units and the
     // claim is one and a half steps, so one step is paid and 334 wait in the balance.
-    let yuma = build(Yuma, pool, 0, &[(1, 43_690_000), (2, 1_000)]);
+    let pool = pool_of(65_535_000);
+    let yuma = same_in_both_modes(pool, 0, &[(1, 43_690_000), (2, 1_000)]);
     assert_eq!((weights(&yuma, &[1, 2]), yuma.row.burn().1), (vec![TOP, 1], 32_767));
     assert_eq!(realised(&yuma.row, 65_535_000).paid_to(uid(2)), 666);
 }
@@ -356,24 +331,22 @@ fn rows_with_nothing_in_them_are_not_paid_by_weight() {
 
 #[test]
 fn ties_go_to_the_lower_uid_and_differ_by_one_weight() {
-    // Four claims of 1 against a pool of 3: 65,535 / 4 leaves 3 weights over.
-    let built = build(Null, pool_of(3), 0, &[(9, 1), (4, 1), (6, 1), (2, 1)]);
-    assert_eq!(weights(&built, &[2, 4, 6, 9]), vec![16_384, 16_384, 16_384, 16_383]);
+    // Claims of 2 and four of 1 against a pool of 5: the sum is 196,605 and each small claim's
+    // share is 32,767.5 weights. The two weights lost to flooring go to the tied remainders by
+    // UID: 2 and 4 get one each, 6 and 9 none.
+    let built = same_in_both_modes(pool_of(5), 0, &[(9, 1), (4, 1), (1, 2), (6, 1), (2, 1)]);
+    assert_eq!(weights(&built, &[1, 2, 4, 6, 9]), vec![TOP, 32_768, 32_768, 32_767, 32_767]);
     assert_eq!(built.row.burn().1, 0);
 }
 
 #[test]
 fn the_residue_never_lifts_a_weight_past_its_claim() {
-    // Pool 1,000, claims 999 + 2: the exact shares are 65,404.06 and 130.93 weights. The one lost
-    // weight goes to the larger remainder, and 131 weights still pay less than the claim of 2.
-    let built = build(Null, pool_of(1_000), 0, &[(1, 999), (2, 2)]);
-    assert_eq!((weights(&built, &[1, 2]), built.row.burn().1), (vec![65_404, 131], 0));
+    // Pool 1,000, claims 999 + 2: the row sums to 65,667 and the small claim's share is 131.47
+    // weights; the residue may not lift it past 131, which pays less than its claim of 2.
+    let built = same_in_both_modes(pool_of(1_000), 0, &[(1, 999), (2, 2)]);
+    assert_eq!(weights(&built, &[1, 2]), vec![TOP, 131]);
     let paid = realised(&built.row, 1_000);
-    assert_eq!((paid.paid_to(uid(1)), paid.paid_to(uid(2))), (998, 1));
-    // Pool 65,535, claims 65,535 and 1: shares are 65,534.0000 and 0.99998 weights; the one lost
-    // weight cannot go to the big claim (already at the top) nor past the small claim.
-    let built = build(Null, pool_of(65_535), 0, &[(1, 65_535), (2, 1)]);
-    assert_eq!((weights(&built, &[1, 2]), built.row.burn().1), (vec![65_534, 1], 0));
+    assert!(paid.paid_to(uid(1)) <= 999 && paid.paid_to(uid(2)) <= 2);
 }
 
 #[test]
@@ -382,7 +355,7 @@ fn the_same_claims_in_any_order_give_the_same_row() {
     for round in 0..200 {
         let count = random.below(40) as usize;
         let mut list: Vec<(u16, u64)> =
-            (0..count).map(|_| (random.below(30) as u16, random.amount())).collect();
+            distinct((0..count).map(|_| (random.below(30) as u16, random.amount())).collect());
         let pool = pool_of(random.amount());
         let mode = MODES[round % 2];
         let first = build(mode, pool, 0, &list);
@@ -402,7 +375,7 @@ fn random_rows_agree_with_the_reference() {
     for round in 0..3_000 {
         let count = random.below(if round % 50 == 0 { 600 } else { 24 }) as usize;
         let list: Vec<(u16, u64)> =
-            (0..count).map(|_| (random.below(700) as u16, random.amount())).collect();
+            distinct((0..count).map(|_| (random.below(700) as u16, random.amount())).collect());
         let pool = Pool::new(PoolInputs {
             alpha_rao: random.amount(),
             units_per_alpha: [1_000_000_000, 4_544_000_000, random.amount()][round % 3],
@@ -459,10 +432,10 @@ fn the_highest_uid_is_an_ordinary_uid() {
 }
 
 #[test]
-fn null_rows_are_coarser_than_yuma_rows_when_many_miners_share_the_pool() {
-    // 256 miners owed about 1,000,000 each against a pool of half the total. A Null row has
-    // 65,535 weights for everybody (about 256 each, so pay moves in steps of 0.4% of a share); a
-    // Yuma row has 65,535 for the largest claim alone. The gap is what waits in balances.
+fn null_rows_are_as_fine_as_yuma_rows_when_many_miners_share_the_pool() {
+    // 256 miners owed about 1,000,000 each against a pool of half the total. A row summing to
+    // 65,535 had about 256 weights each (pay in steps of 0.4% of a share: a gap of 1,106 and 133
+    // unpaid); built max-upscaled (P1) both modes give 65,535 to the largest claim alone.
     let list: Vec<(u16, u64)> = (1..=256).map(|u| (u, 1_000_000 + u64::from(u) * 1_009)).collect();
     let total: u64 = list.iter().map(|(_, c)| *c).sum();
     let pool = total / 2;
@@ -474,7 +447,7 @@ fn null_rows_are_coarser_than_yuma_rows_when_many_miners_share_the_pool() {
     };
     let (null_gap, null_unpaid) = worst_gap(Null);
     let (yuma_gap, yuma_unpaid) = worst_gap(Yuma);
-    assert_eq!((null_gap, null_unpaid), (1_106, 133));
+    assert_eq!((null_gap, null_unpaid), (5, 128));
     assert_eq!((yuma_gap, yuma_unpaid), (5, 128));
 }
 
@@ -486,12 +459,12 @@ fn a_saturated_pool_value_is_not_used_for_the_row() {
     let pool = Pool::new(PoolInputs { alpha_rao: 2_000_000_000, units_per_alpha: u64::MAX });
     assert_eq!(pool.value(), Units::new(u64::MAX));
     assert_eq!(pool_value(&pool), 2 * u128::from(u64::MAX));
-    // A miner owed u64::MAX is owed half of this pool, not all of it.
-    let built = build(Null, pool, 0, &[(1, u64::MAX)]);
-    assert_eq!((weights(&built, &[1]), built.row.burn().1), (vec![32_767], 32_768));
+    // A miner owed u64::MAX is owed half of this pool, not all of it: miner and burn tie.
+    let built = same_in_both_modes(pool, 0, &[(1, u64::MAX)]);
+    assert_eq!((weights(&built, &[1]), built.row.burn().1), (vec![TOP], TOP));
     let rao = realised(&built.row, pool.alpha_rao()).paid_to(uid(1));
-    assert_eq!(rao, 999_984_740);
-    assert_eq!(value(rao, pool.units_per_alpha()).get(), 18_446_462_576_394_986_807);
+    assert_eq!(rao, 1_000_000_000);
+    assert_eq!(value(rao, pool.units_per_alpha()).get(), u64::MAX, "the claim, in full");
     // The largest pool the type can express, against the largest claims.
     let huge = Pool::new(PoolInputs { alpha_rao: u64::MAX, units_per_alpha: u64::MAX });
     for mode in MODES {
@@ -511,10 +484,8 @@ fn paid_alpha_valued_at_the_pool_price_never_exceeds_the_claim() {
         for (u, claim) in list {
             let credited = value(paid.paid_to(uid(u)), pool.units_per_alpha()).get();
             assert!(credited <= claim);
-            // One weight step is about $0.001 of this pool under Null (experiment C, finding 1).
-            if mode == Null {
-                assert!(claim - credited <= 10_234_000 + 1, "uid {u} lost {}", claim - credited);
-            }
+            // One weight step is about $0.001 of this pool or finer (experiment C, finding 1; P1).
+            assert!(claim - credited <= 10_234_000 + 1, "uid {u} lost {}", claim - credited);
         }
     }
 }
@@ -524,14 +495,14 @@ fn paid_alpha_valued_at_the_pool_price_never_exceeds_the_claim() {
 #[test]
 fn pay_row_refuses_what_is_not_a_row_for_its_mode() {
     let u = uid;
-    assert_eq!(WeightRow::for_mode(Null, vec![], (u(0), 0)), Err(RowError::Sum));
+    assert_eq!(WeightRow::for_mode(Null, vec![], (u(0), 0)), Err(RowError::NotMaxUpscaled));
     assert_eq!(WeightRow::for_mode(Yuma, vec![], (u(0), 0)), Err(RowError::NotMaxUpscaled));
-    assert_eq!(WeightRow::for_mode(Null, vec![(u(1), 10)], (u(0), 10)), Err(RowError::Sum));
+    let small = vec![(u(1), 10)];
+    assert_eq!(WeightRow::for_mode(Null, small, (u(0), 10)), Err(RowError::NotMaxUpscaled));
     assert_eq!(
         WeightRow::for_mode(Yuma, vec![(u(1), 10)], (u(0), 65_525)),
         Err(RowError::NotMaxUpscaled)
     );
-    assert_eq!(WeightRow::for_mode(Null, vec![(u(1), TOP)], (u(0), TOP)), Err(RowError::Sum));
     let twice = vec![(u(1), 5), (u(1), 5)];
     assert_eq!(WeightRow::for_mode(Null, twice, (u(0), 65_525)), Err(RowError::Duplicate));
     assert_eq!(WeightRow::for_mode(Yuma, vec![(u(0), 5)], (u(0), TOP)), Err(RowError::BurnIsPayee));
@@ -546,13 +517,11 @@ fn pay_row_refuses_what_is_not_a_row_for_its_mode() {
 
 #[test]
 fn every_row_is_the_shared_weight_row_in_the_shape_of_its_mode() {
-    // Closed: the shared `WeightRow` holds Yuma rows (largest entry 65,535) as well as Null rows
-    // (sum 65,535), so the payout's own row type is gone.
-    let null = build(Null, pool_of(1_000_000), 0, &[(1, 600_000), (2, 300_000)]);
-    assert_eq!((null.row.shape(), null.row.sum()), (RowShape::SumsToFull, 65_535));
-    let yuma = build(Yuma, pool_of(1_000_000), 0, &[(1, 600_000), (2, 300_000)]);
-    assert_eq!((yuma.row.shape(), yuma.row.largest()), (RowShape::MaxIsFull, TOP));
-    assert!(yuma.row.sum() > 65_535);
+    // The shared `WeightRow` holds one shape for both modes (largest entry 65,535, P1), labelled
+    // with its mode, so the payout's own row type is gone.
+    let row = same_in_both_modes(pool_of(1_000_000), 0, &[(1, 600_000), (2, 300_000)]);
+    assert_eq!(row.row.largest(), TOP);
+    assert!(row.row.sum() > 65_535);
     assert_eq!(WeightRow::all_burn(Yuma, uid(0)).mode(), Yuma);
 }
 
@@ -562,13 +531,9 @@ fn leftover_weights_go_round_again_when_small_claims_may_not_take_them() {
     // 0.46 of a weight, and one whole weight would pay it 9, past its claim. So three weights are
     // lost to rounding and only the big claim may take them.
     let list = [(1, 1_000_000), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7)];
-    // Null: it takes one per round for three rounds, 65,532 -> 65,535.
-    let null = build(Null, pool_of(600_000), 0, &list);
-    assert_eq!((null.row.entries(), null.row.burn().1), (&[(uid(1), TOP)][..], 0));
-    assert_eq!(realised(&null.row, 600_000).paid_to(uid(1)), 600_000);
-    // Yuma: the big claim is already at the top weight of a row summing to 65,538, so the three
-    // weights burn: 27 units of the pool, although the pool is short.
-    let yuma = build(Yuma, pool_of(600_000), 0, &list);
+    // The big claim is already at the top weight of a row summing to 65,538, so the three
+    // weights burn: 27 units of the pool, although the pool is short (both modes, P1).
+    let yuma = same_in_both_modes(pool_of(600_000), 0, &list);
     assert_eq!((yuma.row.entries(), yuma.row.burn().1), (&[(uid(1), TOP)][..], 3));
     assert_eq!(realised(&yuma.row, 600_000).paid_to(uid(1)), 599_972);
 }

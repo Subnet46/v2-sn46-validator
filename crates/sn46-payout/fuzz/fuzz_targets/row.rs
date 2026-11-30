@@ -1,9 +1,11 @@
 //! Any claims and any pool, in both consensus modes: the row equals the one an independent
-//! big-integer reference builds; the Yuma row survives the chain's max-upscale unchanged; what
+//! big-integer reference builds; the row survives the chain's max-upscale unchanged in both modes
+//! (P1: one shape, the mode only labels it); what
 //! the chain would pay (in rao, valued at the pool's price) never exceeds a claim and adds up to
-//! the pool; excluded claims are exactly the duplicated UIDs and the burn UID; the order of the
+//! the pool; two claims for one UID (not the burn UID) are refused (P9), and the excluded claims
+//! are exactly the burn UID's; the order of the
 //! claims does not matter, nor does a claim of nothing or one for the burn UID, nor the unit
-//! (claims and pool times k give the same row); and every Null row is a `sn46_types` `WeightRow`.
+//! (claims and pool times k give the same row); and the Null row equals the Yuma row.
 #![no_main]
 use std::collections::BTreeMap;
 
@@ -54,27 +56,25 @@ fn check(case: &reference::Case, pool: Pool, claims: &[Claim], shuffle: u64) {
     if let Err(why) = reference::check(case, &got) {
         panic!("{why}");
     }
-    // Who is excluded, and why, worked out separately.
+    // Who is excluded, and why: only the burn UID's claims (duplicates were refused before).
     let mut times: BTreeMap<u16, u32> = BTreeMap::new();
     for (uid, _) in &case.claims {
         *times.entry(*uid).or_default() += 1;
     }
-    let barred = case.claims.iter().filter(|(uid, _)| *uid == case.burn_uid || times[uid] > 1);
+    let barred = case.claims.iter().filter(|(uid, _)| *uid == case.burn_uid);
     assert_eq!(built.excluded.len(), barred.count());
     for out in &built.excluded {
-        let uid = out.claim.uid.get();
-        let want = if uid == case.burn_uid { Exclusion::BurnUid } else { Exclusion::DuplicateUid };
-        assert_eq!(out.reason, want);
-        assert!(uid == case.burn_uid || times[&uid] > 1);
+        assert_eq!(out.reason, Exclusion::BurnUid);
+        assert_eq!(out.claim.uid.get(), case.burn_uid);
     }
     // The chain: store, apportion in rao, value at the pool's price.
     let mut weights: Vec<u16> = built.row.entries().iter().map(|(_, w)| *w).collect();
     weights.push(built.row.burn().1);
-    if case.yuma {
-        assert_eq!(max_upscale(&weights), weights, "the chain's rescale changed the row");
-    } else {
-        assert_eq!(built.row.sum(), 65_535, "a Null row is stored as sent");
-    }
+    assert_eq!(max_upscale(&weights), weights, "the chain's rescale changed the row");
+    assert_eq!(built.row.mode(), mode);
+    let other = if case.yuma { ConsensusMode::Null } else { ConsensusMode::Yuma };
+    let twin = build(other, pool, case.burn_uid, claims).unwrap();
+    assert_eq!((twin.row.entries(), twin.row.burn()), (built.row.entries(), built.row.burn()));
     let paid = realised(&built.row, pool.alpha_rao());
     let claim_of: BTreeMap<u16, u64> = case.claims.iter().copied().collect();
     let mut out = u128::from(paid.burned) + u128::from(paid.dust);
@@ -129,23 +129,41 @@ fn claims_max() -> usize {
     if *SMALL { 40 } else { PAYEES_MAX + 2 }
 }
 
+/// P9: claims naming one UID twice (other than the burn UID) are refused whole. Returns the claims
+/// with every later repeat of such a UID dropped, so the rest of the target still runs.
+fn refuse_twice(pairs: Vec<(u16, u64)>, burn_uid: u16, pool: Pool) -> Vec<(u16, u64)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let twice = pairs.iter().any(|(uid, _)| *uid != burn_uid && !seen.insert(*uid));
+    if !twice {
+        return pairs;
+    }
+    let claims: Vec<Claim> = pairs.iter().map(|(uid, amount)| claim(*uid, *amount)).collect();
+    let want = if claims.len() > PAYEES_MAX {
+        BuildError::TooManyClaims
+    } else {
+        BuildError::DuplicateUid
+    };
+    for mode in [ConsensusMode::Yuma, ConsensusMode::Null] {
+        assert_eq!(build(mode, pool, burn_uid, &claims), Err(want));
+    }
+    let mut kept = std::collections::BTreeSet::new();
+    pairs.into_iter().filter(|(uid, _)| *uid == burn_uid || kept.insert(*uid)).collect()
+}
+
 fuzz_target!(|input: Input| {
+    let burn_uid = u16::from(input.burn_uid % 24);
     let pairs = shapes::resolve_claims(&input.claims, input.hint, claims_max());
     let total: u128 = pairs.iter().map(|(_, amount)| u128::from(*amount)).sum();
     let (alpha_rao, units_per_alpha) = input.pool.resolve(total, input.hint);
     let pool = Pool::new(PoolInputs { alpha_rao, units_per_alpha });
+    let pairs = refuse_twice(pairs, burn_uid, pool);
     let claims: Vec<Claim> = pairs
         .iter()
         .map(|(uid, amount)| Claim { uid: Uid::new(*uid), amount: Owed::new(Units::new(*amount)) })
         .collect();
     for yuma in [true, false] {
-        let case = reference::Case {
-            yuma,
-            alpha_rao,
-            units_per_alpha,
-            burn_uid: u16::from(input.burn_uid % 24),
-            claims: pairs.clone(),
-        };
+        let case =
+            reference::Case { yuma, alpha_rao, units_per_alpha, burn_uid, claims: pairs.clone() };
         check(&case, pool, &claims, input.shuffle);
     }
 });

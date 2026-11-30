@@ -21,7 +21,7 @@ use sn46_payout::summary::{
     SummaryError, audit, audit_link, build_summary,
 };
 use sn46_types::epoch::{ConsensusMode, EpochSummary, ModelLine, Pool, PoolInputs, Watermarks};
-use sn46_types::ids::{Model, RateVersion};
+use sn46_types::ids::{Model, RateVersion, Uid};
 use sn46_types::units::{Owed, TokenCounts, Tokens, Units};
 
 #[path = "../reference.rs"]
@@ -348,10 +348,12 @@ fn earlier(summary: &EpochSummary) -> Settlement {
                 short: Owed::ZERO,
                 dust: line.balance_before,
             },
+            idle_epochs: 0,
+            written_off: None,
         })
         .collect();
     let watermarks = Watermarks::new(0, summary.watermarks.from_seq()).expect("ascending");
-    Settlement { epoch: epoch(0), watermarks, lines, stray_alpha_rao: 0 }
+    Settlement { epoch: epoch(0), watermarks, lines, stray_alpha_rao: 0, claimed: 0, excess: 0 }
 }
 
 /// An accepted mutant must be one of the harmless kinds, and harmless.
@@ -437,6 +439,22 @@ fuzz_target!(|input: Input| {
     let built = build_summary(&ctx, miners.clone()).expect("a valid ledger builds");
     let audited = audit(&built.summary, &ctx).expect("a built summary passes its audit");
     assert_eq!((&audited.row, &audited.standings), (&built.row, &built.standings));
+
+    // P8: what is built reads back as itself; it goes out from any submitter it does not pay and
+    // whose UID is not the burn's, and is refused from one it pays.
+    use sn46_payout::submit::{SubmitContext, SubmitRefusal, check_before_submit, read_back};
+    assert_eq!(read_back(&built.row, &built.row.stored()), Ok(()));
+    let mode = built.row.mode();
+    let outsider = (0..=u16::MAX)
+        .map(Uid::new)
+        .find(|u| *u != built.row.burn().0 && built.row.weight_of(*u) == 0)
+        .expect("a row names at most 4,097 UIDs");
+    let from = |submitter| SubmitContext { submitter, mode, metagraph: &graph };
+    assert_eq!(check_before_submit(&built.row, &from(outsider)), Ok(()));
+    if let Some((paid, _)) = built.row.entries().first() {
+        let refused = check_before_submit(&built.row, &from(*paid));
+        assert_eq!(refused, Err(SubmitRefusal::PaysSubmitter));
+    }
 
     // The row against the reference, with who is payable decided by a simpler rule: the hotkey
     // holds a UID, is not the owner's, and the UID is not the burn's.
