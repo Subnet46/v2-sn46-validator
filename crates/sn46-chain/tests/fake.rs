@@ -95,7 +95,7 @@ async fn a_commit_is_revealed_at_the_next_epoch_when_its_round_is_stored() {
     let fake = chain(ConsensusMode::Yuma, true);
     let ours = fake.client(hot(2));
     let round = ours.drand_round().await.unwrap();
-    ours.commit(NETUID, &row(ConsensusMode::Yuma), round).unwrap();
+    ours.commit_row(NETUID, &row(ConsensusMode::Yuma), round).await.unwrap();
     let to_epoch = fake.blocks_to_epoch();
     fake.advance(to_epoch);
     let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
@@ -110,7 +110,7 @@ async fn a_commit_whose_round_is_not_stored_in_time_is_dropped_with_no_event() {
     let fake = chain(ConsensusMode::Yuma, true);
     let ours = fake.client(hot(2));
     let far = ours.drand_round().await.unwrap() + 10_000;
-    ours.commit(NETUID, &row(ConsensusMode::Yuma), far).unwrap();
+    ours.commit_row(NETUID, &row(ConsensusMode::Yuma), far).await.unwrap();
     for _ in 0..2 {
         let to_epoch = fake.blocks_to_epoch();
         fake.advance(to_epoch);
@@ -178,8 +178,8 @@ async fn under_yuma_two_commits_both_stay_queued_and_both_reveal() {
     let first =
         WeightRow::for_mode(ConsensusMode::Yuma, vec![(Uid::new(3), 65_535)], (Uid::new(0), 1))
             .unwrap();
-    ours.commit(NETUID, &first, round).unwrap();
-    ours.commit(NETUID, &row(ConsensusMode::Yuma), round + 1_000_000).unwrap();
+    ours.commit_row(NETUID, &first, round).await.unwrap();
+    ours.commit_row(NETUID, &row(ConsensusMode::Yuma), round + 1_000_000).await.unwrap();
     fake.advance(fake.blocks_to_epoch());
     let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
     assert!(
@@ -196,7 +196,7 @@ async fn a_commit_that_missed_its_boundary_is_cleaned_at_the_next_even_if_its_ro
     let fake = chain(ConsensusMode::Yuma, true);
     let ours = fake.client(hot(2));
     let round = ours.drand_round().await.unwrap();
-    ours.commit(NETUID, &row(ConsensusMode::Yuma), round).unwrap();
+    ours.commit_row(NETUID, &row(ConsensusMode::Yuma), round).await.unwrap();
     fake.set_drand_lag(1_000);
     fake.advance(fake.blocks_to_epoch());
     fake.set_drand_lag(1);
@@ -217,7 +217,7 @@ async fn a_hotkey_without_a_validator_permit_cannot_write_under_yuma() {
     fake.set_mode(ConsensusMode::Yuma, true);
     let round = miner.drand_round().await.unwrap();
     assert_eq!(
-        miner.commit(NETUID, &row(ConsensusMode::Yuma), round),
+        miner.commit_row(NETUID, &row(ConsensusMode::Yuma), round).await,
         Err(ClientError::Refused(no_permit))
     );
 }
@@ -236,7 +236,7 @@ async fn a_row_naming_an_unregistered_uid_is_refused_and_a_commit_of_one_never_o
     // Encrypted, it cannot be checked at commit time: it is dropped when opened, with no event.
     fake.set_mode(ConsensusMode::Yuma, true);
     let round = ours.drand_round().await.unwrap();
-    ours.commit(NETUID, &bad, round).unwrap();
+    ours.commit_row(NETUID, &bad, round).await.unwrap();
     fake.advance(fake.blocks_to_epoch());
     let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
     assert!(fake.events_at(epoch).is_empty());

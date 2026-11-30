@@ -71,3 +71,20 @@ async fn a_netuid_that_does_not_exist_is_no_subnet_not_default_settings() {
     let missing = sn46_types::ids::Netuid::new(250);
     assert_eq!(ours.subnet(missing).await, Err(ClientError::NoSubnet));
 }
+
+#[tokio::test]
+async fn the_tip_is_the_best_head_ahead_of_the_finalized_one() {
+    // Codex pass 4: the best-block stream's first item is a finalized block on chainHead_v1.
+    let Some(net) = Localnet::from_env("live tip") else { return };
+    let _one = common::ONE_AT_A_TIME.lock().await;
+    let ours = net.client("validator").await;
+    let mut ahead = 0;
+    for _ in 0..5 {
+        let finalized = ours.head().await.unwrap().block.get();
+        let tip = ours.tip().await.unwrap().block.get();
+        assert!(tip >= finalized, "tip {tip} behind finalized {finalized}");
+        ahead += usize::from(tip > finalized);
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    }
+    assert!(ahead >= 3, "the tip was ahead of finality only {ahead} times in 5");
+}
