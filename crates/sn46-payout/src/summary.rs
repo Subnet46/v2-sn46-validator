@@ -567,6 +567,11 @@ fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Ow
 /// The most credits one epoch may report: one per UID.
 pub const CREDITS_MAX: usize = PAYEES_MAX;
 
+/// Credited above the claims by more than this many thousandths of them raises the alarm (P5).
+/// Our own row never pays past a claim, so beyond a few rao of the chain's rounding an excess
+/// means another validator's row is paying, or the price moved between building and valuing.
+pub const EXCESS_ALARM_PERMILLE: u32 = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledLine {
     pub hotkey: Hotkey,
@@ -586,6 +591,11 @@ pub struct Settlement {
     /// Alpha credited to hotkeys the summary has no line for. Not ours to account for, but worth
     /// an alarm: another validator's row is paying.
     pub stray_alpha_rao: u64,
+    /// The payable claims of the epoch, summed.
+    pub claimed: u128,
+    /// Credited on top of the claims: every line's excess plus the stray alpha, both valued at
+    /// the summary's price.
+    pub excess: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -607,6 +617,28 @@ pub enum SettleError {
 }
 
 impl Settlement {
+    /// The excess in thousandths of what was claimed, rounded up (saturating), when it is above
+    /// `EXCESS_ALARM_PERMILLE` (P5); the signer logs `ExcessCredit` with it. The comparison is
+    /// exact: 10.15 permille is above the line though it truncates to 10 (Codex pass 1). An excess
+    /// with nothing claimed is always above the line.
+    pub fn excess_alarm(&self) -> Option<u32> {
+        if self.excess == 0 {
+            return None;
+        }
+        let line = self.claimed.saturating_mul(u128::from(EXCESS_ALARM_PERMILLE));
+        if self.excess.saturating_mul(1_000) <= line {
+            return None;
+        }
+        // Ceiling division: an exact ratio is reported as it is (Codex pass 2: floor + 1 said 21
+        // for exactly 20); zero claimed has no ratio and reports the most.
+        let scaled = self.excess.saturating_mul(1_000);
+        let permille = (self.claimed > 0)
+            .then(|| scaled.div_ceil(self.claimed))
+            .map_or(u32::MAX, |p| u32::try_from(p).unwrap_or(u32::MAX));
+        debug_assert!(permille > EXCESS_ALARM_PERMILLE, "rounded up past the line");
+        debug_assert!(self.claimed > 0 || permille == u32::MAX, "nothing claimed: always above");
+        Some(permille)
+    }
     /// The balance a hotkey leaves this epoch with: zero when it has no line.
     pub fn balance_of(&self, hotkey: &Hotkey) -> Owed {
         let line = self.lines.iter().find(|line| line.hotkey == *hotkey);
@@ -674,11 +706,18 @@ pub fn settle_epoch(
         lines.push(SettledLine { hotkey: line.hotkey, credited: credit, carried });
     }
     let all = credits.iter().fold(0u64, |sum, (_, rao)| sum.saturating_add(*rao));
+    let stray_alpha_rao = all.saturating_sub(matched);
+    let stray = u128::from(value(stray_alpha_rao, summary.pool.units_per_alpha()).get());
+    let excess = lines
+        .iter()
+        .fold(stray, |sum, line| sum.saturating_add(u128::from(line.carried.excess.get())));
     let settlement = Settlement {
         epoch: summary.claim_epoch,
         watermarks: summary.watermarks,
         lines,
-        stray_alpha_rao: all.saturating_sub(matched),
+        stray_alpha_rao,
+        claimed: total_claims,
+        excess,
     };
     settlement.debug_check(summary);
     Ok(settlement)
