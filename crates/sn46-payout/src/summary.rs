@@ -22,7 +22,7 @@ use crate::carry::{Carried, CarryError, CarryInputs, PoolSplit, carry, entitleme
 use crate::chain::value;
 use sn46_types::epoch::WeightRow;
 
-use crate::row::{Claim, RowInputs, pool_value, row_from_claims};
+use crate::row::{BuildError, Claim, RowInputs, pool_value, row_from_claims};
 use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX, RATES_MAX};
 
 /// One registered hotkey as the chain has it when the row is built.
@@ -207,6 +207,8 @@ pub enum SummaryError {
     Weight { line: usize },
     #[error("not the burn weight the claims and the pool give")]
     BurnWeight,
+    #[error("two payable lines name one UID")]
+    DuplicateUid,
 }
 
 /// What an audit recomputed.
@@ -387,10 +389,13 @@ fn evaluate(summary: &EpochSummary, context: &Context<'_>) -> Result<Evaluated, 
 fn row_of(context: &Context<'_>, claims: &[Claim]) -> Result<WeightRow, SummaryError> {
     let inputs =
         RowInputs { mode: context.mode, pool: context.pool, burn_uid: context.burn_uid, claims };
-    // Cannot fail: payable lines are lines of distinct registered hotkeys, and a metagraph has at
-    // most `PAYEES_MAX` of those.
+    // Cannot fail: payable lines are lines of distinct registered hotkeys, each with the UID the
+    // metagraph gives it, and a metagraph has at most `PAYEES_MAX` of those.
     debug_assert!(claims.len() <= PAYEES_MAX);
-    let built = row_from_claims(&inputs).map_err(|_| SummaryError::TooManyLines)?;
+    let built = row_from_claims(&inputs).map_err(|error| match error {
+        BuildError::TooManyClaims => SummaryError::TooManyLines,
+        BuildError::DuplicateUid => SummaryError::DuplicateUid,
+    })?;
     debug_assert!(built.excluded.is_empty(), "payable lines have distinct UIDs, none the burn's");
     debug_assert!(context.metagraph.owner_holds(built.row.burn().0), "checked in the header");
     Ok(built.row)

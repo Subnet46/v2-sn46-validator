@@ -26,6 +26,11 @@ pub fn owed(n: u64) -> Owed {
 pub fn pool_of(units: u64) -> Pool {
     Pool::new(PoolInputs { alpha_rao: units, units_per_alpha: 1_000_000_000 })
 }
+/// `list` with every later claim for a UID already named dropped: a row refuses two (P9).
+pub fn distinct(list: Vec<(u16, u64)>) -> Vec<(u16, u64)> {
+    let mut seen = std::collections::BTreeSet::new();
+    list.into_iter().filter(|(uid, _)| seen.insert(*uid)).collect()
+}
 pub fn claims(list: &[(u16, u64)]) -> Vec<Claim> {
     list.iter().map(|(u, amount)| Claim { uid: uid(*u), amount: owed(*amount) }).collect()
 }

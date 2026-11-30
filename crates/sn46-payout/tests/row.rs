@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Lcg, MODES, TOP, build, claims, owed, pool_of, uid, weights};
+use common::{Lcg, MODES, TOP, build, claims, distinct, owed, pool_of, uid, weights};
 use sn46_payout::PAYEES_MAX;
 use sn46_payout::chain::{Submitted, apportion, max_upscale, realised, realised_raw, value};
 use sn46_payout::row::{BuildError, Exclusion, RowInputs, pool_value, row_from_claims};
@@ -203,21 +203,17 @@ fn a_claim_for_the_burn_uid_is_kept_out_of_the_row() {
 }
 
 #[test]
-fn a_uid_claimed_twice_is_paid_for_neither_claim() {
+fn a_uid_claimed_twice_is_refused_not_guessed() {
+    // P9: one UID has one hotkey on chain, so two claims for it mean the caller built them wrong.
     for mode in MODES {
-        let built = build(mode, pool_of(1_000), 0, &[(3, 100), (4, 200), (3, 50), (3, 0)]);
-        assert_eq!(built.row.entries().len(), 1);
-        assert_eq!(built.row.weight_of(uid(3)), 0);
-        let reasons: Vec<_> = built.excluded.iter().map(|out| (out.claim, out.reason)).collect();
-        let c = claims(&[(3, 0), (3, 50), (3, 100)]);
-        assert_eq!(
-            reasons,
-            c.into_iter().map(|c| (c, Exclusion::DuplicateUid)).collect::<Vec<_>>()
-        );
+        let list = claims(&[(3, 100), (4, 200), (3, 50), (3, 0)]);
+        let inputs = RowInputs { mode, pool: pool_of(1_000), burn_uid: uid(0), claims: &list };
+        assert_eq!(row_from_claims(&inputs), Err(BuildError::DuplicateUid));
     }
-    // Twice the burn UID: it is the burn rule that applies.
+    // Twice the burn UID: it is the burn rule that applies, both are kept out.
     let built = build(Null, pool_of(1_000), 3, &[(3, 100), (3, 100)]);
     assert!(built.excluded.iter().all(|out| out.reason == Exclusion::BurnUid));
+    assert_eq!(built.excluded.len(), 2);
 }
 
 // ------------------------------------------------------------------ Yuma: who is the largest
@@ -359,7 +355,7 @@ fn the_same_claims_in_any_order_give_the_same_row() {
     for round in 0..200 {
         let count = random.below(40) as usize;
         let mut list: Vec<(u16, u64)> =
-            (0..count).map(|_| (random.below(30) as u16, random.amount())).collect();
+            distinct((0..count).map(|_| (random.below(30) as u16, random.amount())).collect());
         let pool = pool_of(random.amount());
         let mode = MODES[round % 2];
         let first = build(mode, pool, 0, &list);
@@ -379,7 +375,7 @@ fn random_rows_agree_with_the_reference() {
     for round in 0..3_000 {
         let count = random.below(if round % 50 == 0 { 600 } else { 24 }) as usize;
         let list: Vec<(u16, u64)> =
-            (0..count).map(|_| (random.below(700) as u16, random.amount())).collect();
+            distinct((0..count).map(|_| (random.below(700) as u16, random.amount())).collect());
         let pool = Pool::new(PoolInputs {
             alpha_rao: random.amount(),
             units_per_alpha: [1_000_000_000, 4_544_000_000, random.amount()][round % 3],
