@@ -17,6 +17,9 @@ use crate::{
 pub const BLOCK_MILLIS: u64 = 310;
 /// Drand quicknet period.
 pub const DRAND_PERIOD_MILLIS: u64 = 3_000;
+/// The fake's block 0 in Unix milliseconds: a real-looking time after quicknet's genesis, so the
+/// rounds quicknet has published by a block's timestamp mean something (Codex pass 2).
+pub const CLOCK_BASE_MILLIS: u64 = 1_800_000_000_000;
 /// The most blocks one `advance` call walks, so a test cannot spin for ever.
 pub const ADVANCE_MAX: u64 = 1_000_000;
 
@@ -50,10 +53,20 @@ struct State {
     commits: Vec<Commit>,
     /// Drand rounds the chain lags behind real time (its off-chain worker).
     drand_lag: u64,
+    /// Blocks the finalized head lags the tip (`head` reads finalized, `tip` the best block).
+    finality_lag: u64,
+    /// Every epoch block so far, oldest first.
+    epochs: Vec<u64>,
+    /// Every tempo and the block it took effect, oldest first.
+    tempos: Vec<(u64, u16)>,
+    /// Blocks the next due epoch is held back (the per-block epoch cap).
+    defer: u64,
     pending_server_emission: u64,
     /// Rao added to the miners' pool per block.
     emission_per_block: u64,
     events: BTreeMap<u64, Vec<Event>>,
+    /// The row stored for a hotkey at the end of a block whose reveal opened one of its commits.
+    revealed: BTreeMap<(u64, Uid), Vec<(Uid, u16)>>,
     available: bool,
 }
 
@@ -100,9 +113,14 @@ impl FakeChain {
             last_update: BTreeMap::new(),
             commits: Vec::new(),
             drand_lag: 1,
+            finality_lag: 0,
+            epochs: vec![block],
+            tempos: vec![(block, subnet.params.tempo)],
+            defer: 0,
             pending_server_emission: 0,
             emission_per_block: subnet.emission_per_block,
             events: BTreeMap::new(),
+            revealed: BTreeMap::new(),
             available: true,
         };
         Self { state: Arc::new(Mutex::new(state)) }
@@ -121,7 +139,11 @@ impl FakeChain {
             s.pending_server_emission =
                 s.pending_server_emission.saturating_add(s.emission_per_block);
             if crate::next_boundary(s.params.last_epoch_block.get(), s.params.tempo) <= s.block {
-                run_epoch(&mut s);
+                if s.defer > 0 {
+                    s.defer = s.defer.saturating_sub(1);
+                } else {
+                    run_epoch(&mut s);
+                }
             }
         }
     }
@@ -166,11 +188,44 @@ impl FakeChain {
     pub fn set_drand_lag(&self, rounds: u64) {
         lock(&self.state).drand_lag = rounds;
     }
+    /// Hold the next due epoch back by `blocks` (the per-block epoch cap, experiment P).
+    pub fn defer_next_epoch(&self, blocks: u64) {
+        lock(&self.state).defer = blocks;
+    }
+    /// A new tempo from the current block (the owner's call).
+    pub fn set_tempo(&self, tempo: u16) {
+        let mut s = lock(&self.state);
+        let block = s.block;
+        s.tempos.push((block, tempo));
+        s.params.tempo = tempo;
+    }
+    /// `RevealPeriodEpochs`.
+    pub fn set_reveal_period(&self, epochs: u64) {
+        lock(&self.state).params.reveal_period_epochs = epochs;
+    }
+    /// How many blocks the finalized head lags the tip.
+    pub fn set_finality_lag(&self, blocks: u64) {
+        lock(&self.state).finality_lag = blocks;
+    }
 }
 
+fn timestamp_of(block: u64) -> u64 {
+    CLOCK_BASE_MILLIS.saturating_add(block.saturating_mul(BLOCK_MILLIS))
+}
+
+/// The newest round the chain had stored at `block`: what quicknet had published by then, less
+/// the chain's lag.
+fn drand_round_at(s: &State, block: u64) -> u64 {
+    crate::reveal::published_round(timestamp_of(block)).saturating_sub(s.drand_lag)
+}
+
+/// What a reader at the finalized head sees, as the live client reads.
 fn drand_round(s: &State) -> u64 {
-    let millis = s.block.saturating_mul(BLOCK_MILLIS);
-    (millis / DRAND_PERIOD_MILLIS).saturating_sub(s.drand_lag)
+    drand_round_at(s, finalized(s))
+}
+
+fn finalized(s: &State) -> u64 {
+    s.block.saturating_sub(s.finality_lag)
 }
 
 /// Every UID of a row is a registered neuron (the runtime's `UidVecContainInvalidOne` check).
@@ -181,8 +236,11 @@ fn registered(s: &State, row: &[(Uid, u16)]) -> bool {
 fn run_epoch(s: &mut State) {
     let block = s.block;
     s.params.last_epoch_block = Block::new(block);
+    s.epochs.push(block);
     s.pending_server_emission = 0;
-    let stored_round = drand_round(s);
+    // The runtime opens commits with its own block's drand state; finality lag only changes what
+    // clients read (Codex pass 3).
+    let stored_round = drand_round_at(s, block);
     let mut kept = Vec::new();
     for mut commit in std::mem::take(&mut s.commits) {
         // A commit that already missed its boundary is cleaned at the next one with no event,
@@ -196,6 +254,7 @@ fn run_epoch(s: &mut State) {
         }
         if commit.round <= stored_round {
             s.weights.insert(commit.uid, commit.row.clone());
+            s.revealed.insert((block, commit.uid), commit.row.clone());
             s.last_update.insert(commit.uid, block);
             let events = s.events.entry(block).or_default();
             events.push(Event::Revealed { uid: commit.uid });
@@ -243,38 +302,16 @@ impl FakeClient {
         }
         Ok(())
     }
+}
 
-    /// Commit a row for the reveal at the next epoch boundary, decryptable at drand `round`
-    /// (commit-reveal on). The fake keeps the row in the clear; the real client encrypts it.
-    pub fn commit(
-        &self,
-        netuid: Netuid,
-        row: &WeightRow,
-        round: u64,
-    ) -> Result<Landed, ClientError> {
-        let mut s = lock(&self.state);
-        if !s.available {
-            return Err(ClientError::Unavailable);
-        }
-        if netuid != s.params.netuid {
-            return Err(ClientError::NoSubnet);
-        }
-        if !s.params.commit_reveal {
-            return Err(ClientError::Refused(Refusal::Module("CommitRevealDisabled".into())));
-        }
-        let uid = Self::signer_uid(&s, &self.signer)?;
-        Self::admit(&s, uid)?;
-        // Under Null a later commit from the same hotkey replaces the pending one; under Yuma both
-        // stay queued and both reveal (experiment P).
-        if s.params.mode == ConsensusMode::Null {
-            s.commits.retain(|c| c.uid != uid);
-        }
-        let commit = Commit { uid, row: row.stored(), round, missed: 0 };
-        s.commits.push(commit);
-        let block = s.block;
-        s.last_update.insert(uid, block);
-        Ok(Landed { block: Block::new(block) })
+/// The subnet's settings as of `block`: its tempo then and its last epoch by then.
+fn params_at(s: &State, netuid: Netuid, block: u64) -> Result<SubnetParams, ClientError> {
+    if netuid != s.params.netuid {
+        return Err(ClientError::NoSubnet);
     }
+    let last = s.epochs.iter().rev().find(|e| **e <= block).copied().unwrap_or(0);
+    let tempo = s.tempos.iter().rev().find(|(at, _)| *at <= block).map_or(s.params.tempo, |t| t.1);
+    Ok(SubnetParams { last_epoch_block: Block::new(last), tempo, ..s.params })
 }
 
 fn metagraph_of(s: &State) -> Metagraph {
@@ -292,14 +329,16 @@ impl ChainClient for FakeClient {
     }
     async fn head(&self) -> Result<Head, ClientError> {
         self.read(|s| {
-            let timestamp_ms = s.block.saturating_mul(BLOCK_MILLIS);
-            Ok(Head { block: Block::new(s.block), timestamp_ms })
+            let block = finalized(s);
+            Ok(Head { block: Block::new(block), timestamp_ms: timestamp_of(block) })
         })
     }
     async fn subnet(&self, netuid: Netuid) -> Result<SubnetParams, ClientError> {
-        self.read(
-            |s| if netuid == s.params.netuid { Ok(s.params) } else { Err(ClientError::NoSubnet) },
-        )
+        // As of the finalized head, like the live client.
+        self.read(|s| params_at(s, netuid, finalized(s)))
+    }
+    async fn subnet_at(&self, netuid: Netuid, block: Block) -> Result<SubnetParams, ClientError> {
+        self.read(|s| params_at(s, netuid, block.get()))
     }
     async fn metagraph(&self, netuid: Netuid) -> Result<Metagraph, ClientError> {
         self.read(|s| {
@@ -353,5 +392,70 @@ impl ChainClient for FakeClient {
         s.last_update.insert(uid, block);
         s.events.entry(block).or_default().push(Event::WeightsSet { uid });
         Ok(Landed { block: Block::new(block) })
+    }
+    async fn drand_round_at(&self, block: Block) -> Result<u64, ClientError> {
+        self.read(|s| Ok(drand_round_at(s, block.get())))
+    }
+
+    async fn tip(&self) -> Result<Head, ClientError> {
+        self.read(|s| Ok(Head { block: Block::new(s.block), timestamp_ms: timestamp_of(s.block) }))
+    }
+
+    async fn last_epoch_at(&self, netuid: Netuid, block: Block) -> Result<Block, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let last = s.epochs.iter().rev().find(|e| **e <= block.get()).copied();
+            Ok(Block::new(last.unwrap_or(0)))
+        })
+    }
+
+    async fn timestamp_at(&self, block: Block) -> Result<u64, ClientError> {
+        self.read(|_| Ok(timestamp_of(block.get())))
+    }
+
+    async fn commit_row(
+        &self,
+        netuid: Netuid,
+        row: &WeightRow,
+        round: u64,
+    ) -> Result<Landed, ClientError> {
+        let mut s = lock(&self.state);
+        if !s.available {
+            return Err(ClientError::Unavailable);
+        }
+        if netuid != s.params.netuid {
+            return Err(ClientError::NoSubnet);
+        }
+        if !s.params.commit_reveal {
+            return Err(ClientError::Refused(Refusal::Module("CommitRevealDisabled".into())));
+        }
+        let uid = Self::signer_uid(&s, &self.signer)?;
+        Self::admit(&s, uid)?;
+        // Under Null a later commit from the same hotkey replaces the pending one; under Yuma both
+        // stay queued and both reveal (experiment P).
+        if s.params.mode == ConsensusMode::Null {
+            s.commits.retain(|c| c.uid != uid);
+        }
+        s.commits.push(Commit { uid, row: row.stored(), round, missed: 0 });
+        let block = s.block;
+        s.last_update.insert(uid, block);
+        Ok(Landed { block: Block::new(block) })
+    }
+
+    async fn revealed_row_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
+        let signer = self.signer;
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let uid = Self::signer_uid(s, &signer)?;
+            Ok(s.revealed.get(&(block.get(), uid)).cloned())
+        })
     }
 }
