@@ -446,6 +446,26 @@ fn a_metagraph_must_be_one_to_one() {
     assert_eq!(graph.find(&hotkey(3)), None);
 }
 
+#[test]
+fn a_zero_price_burns_the_epoch_and_carries_every_claim_as_short() {
+    // P4 (kept): a price feed of 0 is an input not to trust. The row burns everything and every
+    // payable line carries its whole claim as `short`, the top-up candidate, never as dust that
+    // could be written off.
+    let no_price = Pool::new(PoolInputs { alpha_rao: 147_600_000_000, units_per_alpha: 0 });
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        let ctx = context(1, mode, no_price, &graph, &rates);
+        let b = build_summary(&ctx, inputs()).unwrap();
+        assert_eq!(b.row, sn46_types::epoch::WeightRow::all_burn(mode, uid(0)));
+        assert!(b.summary.miners.iter().all(|line| line.weight == 0));
+        let settled = settle_epoch(&b.summary, &b.standings, &credits(1, &[])).unwrap();
+        for (line, out) in b.summary.miners.iter().zip(&settled.lines) {
+            assert_eq!(out.carried.balance_after, line.claim);
+            assert_eq!((out.carried.short, out.carried.dust), (line.claim, owed(0)));
+        }
+    }
+}
+
 // ------------------------------------------------------------------ settling
 
 fn credits(n: u64, list: &[(u16, u64)]) -> Credited {
