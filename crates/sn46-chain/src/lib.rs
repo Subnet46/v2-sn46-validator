@@ -18,6 +18,7 @@
 
 pub mod fake;
 pub mod live;
+pub mod reveal;
 
 use std::future::Future;
 
@@ -155,6 +156,16 @@ pub enum ClientError {
     NoSubnet,
     #[error("a neuron is missing from the metagraph")]
     NoNeuron,
+    #[error("the commit was not revealed at its boundary")]
+    NotRevealed,
+    #[error("the commit's reveal window has not passed yet")]
+    RevealPending,
+    #[error("commit-reveal with a reveal period of {epochs} epochs is not supported")]
+    UnsupportedRevealPeriod { epochs: u64 },
+    #[error("the commit's boundary has not come yet")]
+    BoundaryNotReached,
+    #[error("the epoch boundary is too close to commit for it; commit after it")]
+    TooLateToCommit,
 }
 
 /// Start-up check (GRILL Q1): the node runs the runtime this build was generated for. Anything
@@ -194,12 +205,135 @@ pub trait ChainClient: Send + Sync {
     ) -> impl Future<Output = Result<u64, ClientError>> + Send;
     /// `Drand.LastStoredRound`: the newest drand pulse the chain has.
     fn drand_round(&self) -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// `Drand.LastStoredRound` as of `block`.
+    fn drand_round_at(&self, block: Block)
+    -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// The best block (the chain tip), ahead of the finalized head that `head` reads. Timing that
+    /// decides what is secret must use it: the finalized head can lag by many seconds.
+    fn tip(&self) -> impl Future<Output = Result<Head, ClientError>> + Send;
+    /// The subnet's settings as of `block`: timing that mixes the tempo and the epoch state must
+    /// read both at one block (Codex pass 5).
+    fn subnet_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<SubnetParams, ClientError>> + Send;
+    /// The subnet's last epoch block as of `block` (`LastMechansimStepBlock` there).
+    fn last_epoch_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<Block, ClientError>> + Send;
     /// Store `row` as this client's hotkey (`set_weights`), every entry burn included.
     fn set_weights(
         &self,
         netuid: Netuid,
         row: &WeightRow,
     ) -> impl Future<Output = Result<Landed, ClientError>> + Send;
+    /// `Timestamp.Now` at an earlier block, to measure real block time.
+    fn timestamp_at(&self, block: Block) -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// Commit `row` encrypted to drand `round` (`commit_timelocked_weights`, commit-reveal on).
+    fn commit_row(
+        &self,
+        netuid: Netuid,
+        row: &WeightRow,
+        round: u64,
+    ) -> impl Future<Output = Result<Landed, ClientError>> + Send;
+    /// When the block opened a commit of this client's hotkey (`TimelockedWeightsRevealed`), the
+    /// row stored for it at the end of that block; `None` when it opened none.
+    fn revealed_row_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<Option<Vec<(Uid, u16)>>, ClientError>> + Send;
+}
+
+/// A commit waiting for its reveal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Committed {
+    pub landed: Landed,
+    pub round: u64,
+    /// The epoch boundary that will reveal it.
+    pub boundary: Block,
+    /// What the reveal must store: the row's entries, burn included, sorted by UID.
+    pub row: Vec<(Uid, u16)>,
+}
+
+/// The most blocks an epoch may run after its boundary before a commit counts as lost: a due epoch
+/// slips when the per-block epoch cap defers it (experiment P), by one block per cap's worth of
+/// subnets due with it; mainnet's 128 subnets at a cap of 2 slip at most 64 blocks.
+pub const DEFERRAL_LIMIT_BLOCKS: u64 = 256;
+/// The most epochs walked back to find the first one after a boundary (`DEFERRAL_LIMIT_BLOCKS`
+/// spans at most this many epochs of the shortest tempo the owner may set, 360, plus one).
+const EPOCH_WALK_MAX: u32 = 4;
+
+/// Commit `row` for the next epoch boundary, with the round chosen from the chain's own clock
+/// (`reveal::choose_round`). `TooLateToCommit` when the boundary is too close: commit after it.
+pub async fn commit_for_next_boundary<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    row: &WeightRow,
+) -> Result<Committed, ClientError> {
+    // Everything that decides secrecy and timing is read at one block, the tip: with finality lag,
+    // finalized reads choose a round quicknet has already published (Codex pass 2), and a tempo
+    // read at another block than the epoch state misplaces the boundary (Codex pass 5).
+    let now = chain.tip().await?;
+    let params = chain.subnet_at(netuid, now.block).await?;
+    // The round and the boundary are chosen for the next epoch; a longer reveal period would
+    // reveal later than recorded and expose the row early (Codex pass 3).
+    if params.reveal_period_epochs != 1 {
+        return Err(ClientError::UnsupportedRevealPeriod { epochs: params.reveal_period_epochs });
+    }
+    let back = Block::new(now.block.get().saturating_sub(reveal::BLOCK_TIME_WINDOW));
+    let earlier = Head { block: back, timestamp_ms: chain.timestamp_at(back).await? };
+    let last = params.last_epoch_block.get();
+    let to_boundary = blocks_to_boundary(now.block.get(), last, params.tempo);
+    let stored_round = chain.drand_round_at(now.block).await?;
+    let timing = reveal::Timing { stored_round, blocks_to_boundary: to_boundary, now, earlier };
+    let round = reveal::choose_round(timing).ok_or(ClientError::TooLateToCommit)?;
+    let landed = chain.commit_row(netuid, row, round).await?;
+    // The boundary that reveals it follows the subnet's state at inclusion: a submission that
+    // crossed the boundary it was planned for waits for the next one (Codex pass 2).
+    let then = chain.subnet_at(netuid, landed.block).await?;
+    let after = blocks_to_boundary(landed.block.get(), then.last_epoch_block.get(), then.tempo);
+    let boundary = Block::new(landed.block.get().saturating_add(after));
+    Ok(Committed { landed, round, boundary, row: row.stored() })
+}
+
+/// After the boundary: the commit is a submission only if the epoch that actually ran for its
+/// boundary (the first at or after it, however late the per-block cap pushed it) opened a commit
+/// of ours and stored exactly the committed row (Codex passes 2 and 5). Pending until that epoch
+/// has run, within `DEFERRAL_LIMIT_BLOCKS`; asked late, it still judges that epoch, so a later
+/// commit's reveal never confirms it.
+pub async fn confirm_reveal<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    committed: &Committed,
+) -> Result<(), ClientError> {
+    let head = chain.head().await?.block;
+    let first = committed.boundary.get();
+    if head.get() < first {
+        return Err(ClientError::BoundaryNotReached);
+    }
+    let mut epoch = chain.last_epoch_at(netuid, head).await?.get();
+    if epoch < first {
+        let lost = head.get() > first.saturating_add(DEFERRAL_LIMIT_BLOCKS);
+        return Err(if lost { ClientError::NotRevealed } else { ClientError::RevealPending });
+    }
+    // The latest epoch may be a later one; walk back to the first at or after the boundary.
+    for _ in 0..EPOCH_WALK_MAX {
+        let Some(before) = epoch.checked_sub(1) else { break };
+        let earlier = chain.last_epoch_at(netuid, Block::new(before)).await?.get();
+        if earlier < first {
+            break;
+        }
+        epoch = earlier;
+    }
+    debug_assert!(epoch >= first, "judged at an epoch at or after the boundary");
+    match chain.revealed_row_at(netuid, Block::new(epoch)).await? {
+        Some(stored) if stored == committed.row => Ok(()),
+        _ => Err(ClientError::NotRevealed),
+    }
 }
 
 /// The block of the next epoch boundary: on spec 497 `LastEpochBlock + tempo`, observed on the
