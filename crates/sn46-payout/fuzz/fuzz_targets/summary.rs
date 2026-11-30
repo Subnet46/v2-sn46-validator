@@ -348,6 +348,8 @@ fn earlier(summary: &EpochSummary) -> Settlement {
                 short: Owed::ZERO,
                 dust: line.balance_before,
             },
+            idle_epochs: 0,
+            written_off: None,
         })
         .collect();
     let watermarks = Watermarks::new(0, summary.watermarks.from_seq()).expect("ascending");
