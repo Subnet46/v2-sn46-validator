@@ -1,0 +1,17 @@
+[package]
+name = "sn46-chain"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The chain as the signer and the watchdog use it: reads, weight rows, commit-reveal; a subxt client and an in-memory fake."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
+thiserror = "2"
+
+[dev-dependencies]
+# An executor for the async client in tests.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
