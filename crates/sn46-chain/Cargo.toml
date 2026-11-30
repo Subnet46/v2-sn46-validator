@@ -11,7 +11,17 @@ workspace = true
 [dependencies]
 sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "3d6db63f33901d00a2947f07bcbf4f98a5347179" }
 thiserror = "2"
+# The client for a real node (GRILL Q1): typed calls and storage generated from the spec-497
+# metadata checked in under metadata/, so a renamed call fails to compile, not on mainnet.
+subxt = "0.51"
+# sr25519 signing of our validator hotkey (ADR 0020 allows sr25519 in the validator only).
+subxt-signer = { version = "0.51", features = ["sr25519"] }
+# A deadline on the finalization wait (subxt already runs on tokio): a node that stops finalizing
+# must not hang a submission (AGENTS.md: every wait bounded).
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 # An executor for the async client in tests.
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+# Reads the local chain harness's state file (scripts/v2-chain/state.json) in the live tests.
+serde_json = "1"

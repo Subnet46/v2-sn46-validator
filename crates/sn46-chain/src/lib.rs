@@ -17,6 +17,7 @@
 //! Every call names a local or real node by URL; nothing here decides which network to use.
 
 pub mod fake;
+pub mod live;
 
 use std::future::Future;
 

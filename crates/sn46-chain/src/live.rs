@@ -1,0 +1,296 @@
+//! The subxt client for a real node (GRILL Q1), generated from the spec-497 metadata checked in
+//! under `metadata/`. Rows are read and written for mechanism 0, whose storage index is the
+//! netuid.
+
+use sn46_types::epoch::{ConsensusMode, WeightRow};
+use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
+use subxt::{OnlineClient, SubstrateConfig};
+use subxt_signer::sr25519::Keypair;
+
+use crate::{
+    ChainClient, ClientError, Head, Landed, Metagraph, NEURONS_MAX, Neuron, Refusal, Runtime,
+    SubnetParams, row_lists,
+};
+
+#[subxt::subxt(runtime_metadata_path = "metadata/spec-497.scale")]
+pub mod spec497 {}
+
+use spec497::runtime_types::subtensor_runtime_common::{NetUid, NetUidStorageIndex};
+
+/// The longest one public write may take, from its first storage read to its finalized outcome.
+/// Finality on subtensor takes seconds; minutes without it mean the node or the chain is stuck.
+pub const FINALIZE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// `future`, or `Unavailable` once `limit` has passed.
+async fn with_deadline<T>(
+    future: impl std::future::Future<Output = Result<T, ClientError>>,
+    limit: std::time::Duration,
+) -> Result<T, ClientError> {
+    tokio::time::timeout(limit, future).await.unwrap_or(Err(ClientError::Unavailable))
+}
+
+/// The spec this client was generated for.
+pub const SPEC_VERSION: u32 = 497;
+
+/// A connection to one node, signing as one hotkey.
+pub struct LiveChain {
+    api: OnlineClient<SubstrateConfig>,
+    signer: Keypair,
+}
+
+impl std::fmt::Debug for LiveChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key: only whose it is.
+        write!(f, "LiveChain(signer {:?})", self.signer.public_key().0)
+    }
+}
+
+fn unavailable<E>(_: E) -> ClientError {
+    ClientError::Unavailable
+}
+
+impl LiveChain {
+    /// Connect and check the runtime is the one this build was generated for (start-up check).
+    pub async fn connect(url: &str, signer: Keypair) -> Result<Self, ClientError> {
+        let api =
+            OnlineClient::<SubstrateConfig>::from_insecure_url(url).await.map_err(unavailable)?;
+        let at = api.at_current_block().await.map_err(unavailable)?;
+        if !spec497::is_codegen_valid_for(at.metadata_ref()) {
+            return Err(ClientError::RuntimeMismatch { got: at.spec_version() });
+        }
+        Ok(Self { api, signer })
+    }
+
+    async fn at(&self) -> Result<AtBlock, ClientError> {
+        self.api.at_current_block().await.map_err(unavailable)
+    }
+}
+
+type AtBlock = subxt::client::ClientAtBlock<
+    SubstrateConfig,
+    subxt::client::OnlineClientAtBlockImpl<SubstrateConfig>,
+>;
+
+/// The custom code in a refusal text from the transaction pool ("Custom error: 6"), if any.
+pub fn custom_code(text: &str) -> Option<u8> {
+    let at = text.find("Custom error: ")?;
+    let rest = text.get(at.saturating_add("Custom error: ".len())..)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+fn refused(text: &str) -> ClientError {
+    custom_code(text)
+        .map_or(ClientError::Unavailable, |code| ClientError::Refused(Refusal::from_custom(code)))
+}
+
+/// An included extrinsic that failed in dispatch is a refusal with the pallet error's name
+/// (`SubtensorModule.UidVecContainInvalidOne`), never an outage (Codex pass 2). Only a failure to
+/// fetch or read the block's events is `Unavailable`.
+fn dispatch_refusal(error: &subxt::error::TransactionEventsError) -> ClientError {
+    use subxt::error::{DispatchError, TransactionEventsError as E};
+    match error {
+        E::ExtrinsicFailed(DispatchError::Module(module)) => {
+            let name = module.details().map_or_else(
+                |_| format!("module {}.{}", module.pallet_index(), module.error_index()),
+                |d| format!("{}.{}", d.pallet.name(), d.variant.name),
+            );
+            ClientError::Refused(Refusal::Module(name))
+        }
+        E::ExtrinsicFailed(other) => ClientError::Refused(Refusal::Module(format!("{other:?}"))),
+        E::CannotDecodeDispatchError { .. } => {
+            ClientError::Refused(Refusal::Module("undecodable dispatch error".into()))
+        }
+        _ => ClientError::Unavailable,
+    }
+}
+
+fn netuid(n: Netuid) -> NetUid {
+    NetUid(n.get())
+}
+
+/// Mechanism 0: its storage index is the netuid itself.
+fn index(n: Netuid) -> NetUidStorageIndex {
+    NetUidStorageIndex(n.get())
+}
+
+async fn fetch<A>(at: &AtBlock, address: A, keys: A::KeyParts) -> Result<A::Value, ClientError>
+where
+    A: subxt::storage::Address,
+    A::Value: subxt::ext::scale_decode::DecodeAsType,
+{
+    let entry = at.storage().entry(address).map_err(|_| ClientError::Decode("storage entry"))?;
+    let value = entry.fetch(keys).await.map_err(unavailable)?;
+    value.decode().map_err(|_| ClientError::Decode("storage value"))
+}
+
+impl LiveChain {
+    async fn neurons(&self, at: &AtBlock, n: Netuid) -> Result<Vec<Neuron>, ClientError> {
+        let api = spec497::storage().subtensor_module();
+        let count = fetch(at, api.subnetwork_n(), (netuid(n),)).await?;
+        let permits = fetch(at, api.validator_permit(), (netuid(n),)).await?;
+        let mut neurons = Vec::with_capacity(usize::from(count).min(NEURONS_MAX));
+        for uid in 0..count.min(u16::try_from(NEURONS_MAX).unwrap_or(u16::MAX)) {
+            let hot = fetch(at, api.keys(), (netuid(n), uid)).await?;
+            let cold = fetch(at, api.owner(), (hot,)).await?;
+            let stake = fetch(at, api.total_hotkey_alpha(), (hot, netuid(n))).await?;
+            neurons.push(Neuron {
+                uid: Uid::new(uid),
+                hotkey: Hotkey::from_public_key(hot.0),
+                coldkey: Coldkey::from_public_key(cold.0),
+                validator_permit: permits.get(usize::from(uid)).copied().unwrap_or(false),
+                stake_rao: stake.0,
+            });
+        }
+        debug_assert!(neurons.is_sorted_by(|a, b| a.uid < b.uid));
+        Ok(neurons)
+    }
+
+    /// Sign, submit, wait for finality and read the outcome. Callers run it inside
+    /// `with_deadline` together with their storage reads (Codex passes 4 and 5).
+    async fn submit_unbounded<C: subxt::tx::Payload>(
+        &self,
+        call: &C,
+    ) -> Result<Landed, ClientError> {
+        let at = self.at().await?;
+        let progress = at
+            .transactions()
+            .sign_and_submit_then_watch_default(call, &self.signer)
+            .await
+            .map_err(|e| refused(&e.to_string()))?;
+        let in_block = progress.wait_for_finalized().await.map_err(|e| refused(&e.to_string()))?;
+        let hash = in_block.block_hash();
+        in_block.wait_for_success().await.map_err(|e| dispatch_refusal(&e))?;
+        let block = self.api.at_block(hash).await.map_err(unavailable)?;
+        Ok(Landed { block: Block::new(block.block_number()) })
+    }
+
+    /// The hotkey this client signs as.
+    pub fn hotkey(&self) -> Hotkey {
+        Hotkey::from_public_key(self.signer.public_key().0)
+    }
+}
+
+impl ChainClient for LiveChain {
+    async fn runtime(&self) -> Result<Runtime, ClientError> {
+        let at = self.at().await?;
+        let hash = at.metadata_ref().hasher().hash();
+        Ok(Runtime { spec_version: at.spec_version(), metadata_hash: hash })
+    }
+
+    async fn head(&self) -> Result<Head, ClientError> {
+        let at = self.at().await?;
+        let now = fetch(&at, spec497::storage().timestamp().now(), ()).await?;
+        Ok(Head { block: Block::new(at.block_number()), timestamp_ms: now })
+    }
+
+    async fn subnet(&self, n: Netuid) -> Result<SubnetParams, ClientError> {
+        let at = self.at().await?;
+        let api = spec497::storage().subtensor_module();
+        // Storage maps answer defaults for a subnet that does not exist (Codex pass 4).
+        if !fetch(&at, api.networks_added(), (netuid(n),)).await? {
+            return Err(ClientError::NoSubnet);
+        }
+        let mode = match fetch(&at, api.subnet_epoch_consensus(), (netuid(n),)).await? {
+            spec497::runtime_types::pallet_subtensor::pallet::EpochConsensus::Yuma => {
+                ConsensusMode::Yuma
+            }
+            spec497::runtime_types::pallet_subtensor::pallet::EpochConsensus::Null => {
+                ConsensusMode::Null
+            }
+        };
+        Ok(SubnetParams {
+            netuid: n,
+            tempo: fetch(&at, api.tempo(), (netuid(n),)).await?,
+            mode,
+            commit_reveal: fetch(&at, api.commit_reveal_weights_enabled(), (netuid(n),)).await?,
+            weights_rate_limit: fetch(&at, api.weights_set_rate_limit(), (netuid(n),)).await?,
+            activity_cutoff_blocks: crate::activity_cutoff_blocks(
+                fetch(&at, api.activity_cutoff_factor_milli(), (netuid(n),)).await?.into(),
+                fetch(&at, api.tempo(), (netuid(n),)).await?,
+            ),
+            last_epoch_block: Block::new(
+                fetch(&at, api.last_mechansim_step_block(), (netuid(n),)).await?,
+            ),
+            reveal_period_epochs: fetch(&at, api.reveal_period_epochs(), (netuid(n),)).await?,
+            version_key: fetch(&at, api.weights_version_key(), (netuid(n),)).await?,
+        })
+    }
+
+    async fn metagraph(&self, n: Netuid) -> Result<Metagraph, ClientError> {
+        let at = self.at().await?;
+        let api = spec497::storage().subtensor_module();
+        let owner = fetch(&at, api.subnet_owner(), (netuid(n),)).await?;
+        let neurons = self.neurons(&at, n).await?;
+        Ok(Metagraph {
+            netuid: n,
+            block: Block::new(at.block_number()),
+            owner_coldkey: Coldkey::from_public_key(owner.0),
+            neurons,
+        })
+    }
+
+    async fn weights(&self, n: Netuid, uid: Uid) -> Result<Vec<(Uid, u16)>, ClientError> {
+        let at = self.at().await?;
+        let api = spec497::storage().subtensor_module();
+        let row = fetch(&at, api.weights(), (index(n), uid.get())).await?;
+        let mut row: Vec<(Uid, u16)> =
+            row.into_iter().filter(|(_, w)| *w > 0).map(|(u, w)| (Uid::new(u), w)).collect();
+        row.sort_unstable_by_key(|(u, _)| *u);
+        Ok(row)
+    }
+
+    async fn pending_server_emission(&self, n: Netuid) -> Result<u64, ClientError> {
+        let at = self.at().await?;
+        let api = spec497::storage().subtensor_module();
+        Ok(fetch(&at, api.pending_server_emission(), (netuid(n),)).await?.0)
+    }
+
+    async fn drand_round(&self) -> Result<u64, ClientError> {
+        let at = self.at().await?;
+        fetch(&at, spec497::storage().drand().last_stored_round(), ()).await
+    }
+
+    async fn set_weights(&self, n: Netuid, row: &WeightRow) -> Result<Landed, ClientError> {
+        // The whole write inside one deadline, its storage reads included (Codex pass 5).
+        let write = async {
+            let params = self.subnet(n).await?;
+            let (uids, weights) = row_lists(row);
+            debug_assert_eq!(uids.len(), weights.len());
+            let call = spec497::transactions().subtensor_module().set_weights(
+                netuid(n),
+                uids,
+                weights,
+                params.version_key,
+            );
+            self.submit_unbounded(&call).await
+        };
+        with_deadline(write, FINALIZE_WAIT).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_wait_that_never_ends_is_cut_off_as_unavailable() {
+        // Codex pass 3: a node that stays connected but stops finalizing must not hang a
+        // submission for ever.
+        let never = std::future::pending::<Result<u8, ClientError>>();
+        let cut = with_deadline(never, std::time::Duration::from_millis(20)).await;
+        assert_eq!(cut, Err(ClientError::Unavailable));
+        let quick = with_deadline(async { Ok::<u8, ClientError>(7) }, FINALIZE_WAIT).await;
+        assert_eq!(quick, Ok(7));
+    }
+
+    #[test]
+    fn a_custom_code_is_read_from_the_pool_refusal() {
+        let text = "Transaction is invalid: Invalid Transaction: Custom error: 6";
+        assert_eq!(custom_code(text), Some(6));
+        assert_eq!(custom_code("Custom error: 255 (x)"), Some(255));
+        assert_eq!(custom_code("Custom error: "), None);
+        assert_eq!(custom_code("Bad origin"), None);
+        assert_eq!(refused(text), ClientError::Refused(Refusal::TooFast));
+    }
+}
