@@ -1,9 +1,10 @@
 //! Any claims and any pool, in both consensus modes: the row equals the one an independent
-//! big-integer reference builds; the Yuma row survives the chain's max-upscale unchanged; what
+//! big-integer reference builds; the row survives the chain's max-upscale unchanged in both modes
+//! (P1: one shape, the mode only labels it); what
 //! the chain would pay (in rao, valued at the pool's price) never exceeds a claim and adds up to
 //! the pool; excluded claims are exactly the duplicated UIDs and the burn UID; the order of the
 //! claims does not matter, nor does a claim of nothing or one for the burn UID, nor the unit
-//! (claims and pool times k give the same row); and every Null row is a `sn46_types` `WeightRow`.
+//! (claims and pool times k give the same row); and the Null row equals the Yuma row.
 #![no_main]
 use std::collections::BTreeMap;
 
@@ -70,11 +71,11 @@ fn check(case: &reference::Case, pool: Pool, claims: &[Claim], shuffle: u64) {
     // The chain: store, apportion in rao, value at the pool's price.
     let mut weights: Vec<u16> = built.row.entries().iter().map(|(_, w)| *w).collect();
     weights.push(built.row.burn().1);
-    if case.yuma {
-        assert_eq!(max_upscale(&weights), weights, "the chain's rescale changed the row");
-    } else {
-        assert_eq!(built.row.sum(), 65_535, "a Null row is stored as sent");
-    }
+    assert_eq!(max_upscale(&weights), weights, "the chain's rescale changed the row");
+    assert_eq!(built.row.mode(), mode);
+    let other = if case.yuma { ConsensusMode::Null } else { ConsensusMode::Yuma };
+    let twin = build(other, pool, case.burn_uid, claims).unwrap();
+    assert_eq!((twin.row.entries(), twin.row.burn()), (built.row.entries(), built.row.burn()));
     let paid = realised(&built.row, pool.alpha_rao());
     let claim_of: BTreeMap<u16, u64> = case.claims.iter().copied().collect();
     let mut out = u128::from(paid.burned) + u128::from(paid.dust);

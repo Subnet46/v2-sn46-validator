@@ -194,7 +194,9 @@ fn an_honest_chain_never_credits_past_a_claim() {
     }
 }
 
-/// A pool where one Null weight is worth exactly 100 units, and the burn is nearly all of it.
+/// A pool where a weight of a row summing to 65,535 is worth exactly 100 units, and the burn is
+/// nearly all of it. Rows are built max-upscaled in both modes (P1), so they sum to 65,536 here
+/// and a weight is worth 99.998 units.
 const STEP: u64 = 100;
 fn stepped_pool() -> Pool {
     pool_of(65_535 * STEP)
@@ -203,8 +205,8 @@ fn stepped_pool() -> Pool {
 #[test]
 fn a_tiny_earner_is_paid_as_soon_as_the_balance_reaches_one_weight_step() {
     // One unit earned per epoch. Nothing is paid until the balance is one step (100 units), then
-    // the whole balance at once: exactly under Null, to within a unit under Yuma, where the row
-    // sums to 65,536 and one weight is worth 99.998 units.
+    // the whole balance to within a unit: the row sums to 65,536 and one weight is worth 99.998
+    // units (both modes, P1).
     for mode in MODES {
         let mut world = World::new(mode, &[1]);
         let mut payments = 0;
@@ -214,11 +216,7 @@ fn a_tiny_earner_is_paid_as_soon_as_the_balance_reaches_one_weight_step() {
             if claim < STEP {
                 assert_eq!(paid, 0, "{mode:?} epoch {round}");
             } else {
-                assert_eq!(
-                    paid,
-                    if mode == Null { STEP } else { STEP - 1 },
-                    "{mode:?} epoch {round}"
-                );
+                assert_eq!(paid, STEP - 1, "{mode:?} epoch {round}");
                 payments += 1;
             }
             assert_eq!(world.balance(1), claim - paid);
@@ -240,8 +238,7 @@ fn dust_below_one_step_waits_for_as_long_as_nothing_changes() {
         }
         // It is paid when the step shrinks below it (a smaller pool)...
         let paid = world.run(pool_of(65_535 * 99), &[], &mut honest);
-        let want = if mode == Null { (99, 0) } else { (98, 1) };
-        assert_eq!((paid[&1], world.balance(1)), want, "{mode:?}");
+        assert_eq!((paid[&1], world.balance(1)), (98, 1), "{mode:?}");
     }
     // ...or by a cash top-up, which is the only way out if the miner has left.
     let mut world = World::new(Null, &[1]);
@@ -378,7 +375,7 @@ fn in_a_long_shortfall_a_miner_below_one_weight_is_paid_a_smaller_fraction() {
     // total, 2,000 epochs. The carried balance keeps every claim in proportion to what is still
     // owed, so four of them converge on being paid 40%. The fifth is owed 5 millionths of the
     // total, less than one weight of 65,535 in either mode, for ever: it is only paid when a
-    // weight lost to rounding is left for it, which comes to 25% (Null) or 35% (Yuma) here.
+    // weight lost to rounding is left for it, which comes to 35% here (both modes, P1).
     // Nothing is lost (the rest is in its balance) but only a cash top-up evens it out.
     let rates = [1_000_000u64, 300_000, 10_000, 100, 7];
     let pool = pool_of(rates.iter().sum::<u64>() * 2 / 5);
@@ -397,8 +394,7 @@ fn in_a_long_shortfall_a_miner_below_one_weight_is_paid_a_smaller_fraction() {
             .zip(rates)
             .map(|(paid, rate)| paid * 1_000 / (rate * 2_000))
             .collect();
-        let want = if mode == Null { [400, 400, 399, 390, 250] } else { [399, 399, 399, 405, 348] };
-        assert_eq!(per_mille, want, "{mode:?}");
+        assert_eq!(per_mille, [399, 399, 399, 405, 348], "{mode:?}");
         assert_eq!(world.balance(5), 7 * 2_000 - paid_total[4]);
     }
 }

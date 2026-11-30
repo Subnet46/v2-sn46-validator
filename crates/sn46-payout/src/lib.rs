@@ -10,8 +10,8 @@
 //!   past `c x S / pool`. Whatever is left is the burn weight.
 //! - **No rounding can pay past a claim.** Every weight satisfies `w x pool <= c x S` exactly, so
 //!   `pool x w / S` is at most the claim whichever way the chain rounds.
-//! - **Yuma rows are built max-upscaled** (largest entry 65,535) so the chain's own rescale is the
-//!   identity. **Null rows sum to 65,535** and are stored raw.
+//! - **Rows are built max-upscaled** (largest entry 65,535) in both modes (decision P1): Yuma's own
+//!   rescale is then the identity, and Null, which stores the row as sent, pays at the finer step.
 //! - **Never empty.** Nothing payable, a pool worth nothing, or every weight rounding to zero all
 //!   give the all-burn row.
 //! - **A balance never goes negative.** What the chain credits above a claim is the miner's to keep
@@ -25,7 +25,7 @@ pub mod row;
 pub mod summary;
 pub mod wide;
 
-/// The largest single weight, and what a Null row sums to.
+/// The largest single weight: the largest entry of every row.
 pub const WEIGHT_MAX: u16 = u16::MAX;
 
 /// The most payees one row may carry. The chain allows at most 4,096 UIDs on a subnet; SN46 has
@@ -51,6 +51,6 @@ sn46_types::static_check!(PAYEES_MAX < WEIGHT_MAX as usize, "the rounding residu
 sn46_types::static_check!(RATES_MAX >= MODEL_LINES_MAX, "one miner's lines can each cite a card");
 sn46_types::static_check!(LINES_MAX >= PAYEES_MAX, "every registered hotkey can have a line");
 sn46_types::static_check!(
-    sn46_types::epoch::WEIGHT_SUM == WEIGHT_MAX as u32,
-    "a Null row is a sn46-types WeightRow"
+    sn46_types::epoch::WEIGHT_TOP == WEIGHT_MAX,
+    "rows are sn46-types WeightRows: the same top weight"
 );

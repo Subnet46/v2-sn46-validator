@@ -143,30 +143,28 @@ pub fn check(case: &Case, got: &Row) -> Result<(), String> {
         return if *got == all_burn { Ok(()) } else { Err(format!("want all burn, got {got:?}")) };
     }
     let denominator = total.clone().max(pool.clone());
-    let sum = if case.yuma {
-        let largest = big(*payable.values().max().unwrap());
-        let miner_sum = (&top * &denominator).div_ceil(&largest);
-        let (_, burn) = weights_for_sum(&payable, &pool, &miner_sum);
-        if burn <= top {
-            miner_sum
-        } else {
-            // The burn is the largest entry. Any sum with burn exactly at the top and one more
-            // pushing it over is accepted: take the row's own sum and check that it is one.
-            if got.burn != TOP as u16 {
-                return Err(format!("burn should be the top weight, got {}", got.burn));
-            }
-            if got_sum >= miner_sum {
-                return Err("sum at or past the point where a miner hits the top".into());
-            }
-            let next = &got_sum + BigUint::one();
-            let floors: BigUint = payable.values().map(|c| big(*c) * &next / &denominator).sum();
-            if &next - floors <= top {
-                return Err("one more weight step would still fit: sum not maximal".into());
-            }
-            got_sum.clone()
-        }
+    // One rule for both modes (P1): the largest entry is the top weight. The mode only labels
+    // the row.
+    let largest = big(*payable.values().max().unwrap());
+    let miner_sum = (&top * &denominator).div_ceil(&largest);
+    let (_, burn) = weights_for_sum(&payable, &pool, &miner_sum);
+    let sum = if burn <= top {
+        miner_sum
     } else {
-        top.clone()
+        // The burn is the largest entry. Any sum with burn exactly at the top and one more
+        // pushing it over is accepted: take the row's own sum and check that it is one.
+        if got.burn != TOP as u16 {
+            return Err(format!("burn should be the top weight, got {}", got.burn));
+        }
+        if got_sum >= miner_sum {
+            return Err("sum at or past the point where a miner hits the top".into());
+        }
+        let next = &got_sum + BigUint::one();
+        let floors: BigUint = payable.values().map(|c| big(*c) * &next / &denominator).sum();
+        if &next - floors <= top {
+            return Err("one more weight step would still fit: sum not maximal".into());
+        }
+        got_sum.clone()
     };
     let (weights, burn) = weights_for_sum(&payable, &pool, &sum);
     let want = as_row(&weights, &burn).ok_or("reference weights do not fit 16 bits")?;
@@ -186,7 +184,6 @@ fn properties(
     pool: &BigUint,
     sum: &BigUint,
 ) -> Result<(), String> {
-    let top = big(u64::from(TOP));
     let total: BigUint = payable.values().map(|c| big(*c)).sum();
     let denominator = total.clone().max(pool.clone());
     let weight_of: BTreeMap<u16, u16> = got.entries.iter().copied().collect();
@@ -194,11 +191,11 @@ fn properties(
         return Err("entries not sorted and unique".into());
     }
     let largest = got.entries.iter().map(|(_, w)| *w).max().unwrap_or(0).max(got.burn);
-    if case.yuma && u32::from(largest) != TOP {
-        return Err(format!("Yuma row not max-upscaled: largest {largest}"));
-    }
-    if !case.yuma && *sum != top {
-        return Err(format!("Null row sums to {sum}"));
+    if u32::from(largest) != TOP {
+        return Err(format!(
+            "row not max-upscaled ({} mode): largest {largest}",
+            if case.yuma { "Yuma" } else { "Null" }
+        ));
     }
     for (uid, weight) in &got.entries {
         if !payable.contains_key(uid) {
