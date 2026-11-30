@@ -212,8 +212,15 @@ fn run_epoch(
         }
         per_miner = seen.into_iter().map(|(n, rao)| (hotkey(n), rao)).collect();
     }
-    let per_miner = per_miner.into_iter().map(|(h, rao)| (h, AlphaRao::new(rao))).collect();
-    let credited = Credited::new(epoch(round), per_miner, AlphaRao::ZERO).unwrap();
+    let per_miner: Vec<(Hotkey, AlphaRao)> =
+        per_miner.into_iter().map(|(h, rao)| (h, AlphaRao::new(rao))).collect();
+    // Read at the end of the pay epoch (C4); the claim epoch's own label is refused.
+    let wrong = Credited::new(epoch(round), per_miner.clone(), AlphaRao::ZERO).unwrap();
+    assert_eq!(
+        settle_epoch(&built.summary, &built.standings, &wrong),
+        Err(sn46_payout::summary::SettleError::Epoch)
+    );
+    let credited = Credited::new(epoch(round + 1), per_miner, AlphaRao::ZERO).unwrap();
     let settlement = settle_epoch(&built.summary, &built.standings, &credited).expect("settles");
     let pool_units = pool_value(&pool);
     let payable_total: u128 = built

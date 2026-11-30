@@ -590,7 +590,9 @@ pub struct Settlement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SettleError {
-    #[error("the credits are for another epoch")]
+    /// Credits are labelled by the epoch whose end paid them, which for this summary is its pay
+    /// epoch, the one after the work (C4).
+    #[error("the credits were not paid at the end of this summary's pay epoch")]
     Epoch,
     #[error("not the standings the summary's lines carry")]
     Standings,
@@ -624,13 +626,15 @@ impl Settlement {
 
 /// Settles an audited summary against the chain's credits. `standings` are the ones `audit` (or
 /// `build_summary`) returned for this summary, and must be the ones its lines carry: who is
-/// entitled is never the caller's to change (overnight review V3).
+/// entitled is never the caller's to change (overnight review V3). The credits are those read at
+/// the end of the summary's pay epoch, and settle its claim epoch (C4): work of epoch N is paid by
+/// the row submitted in N+1, at N+1's end.
 pub fn settle_epoch(
     summary: &EpochSummary,
     standings: &[Standing],
     credited: &Credited,
 ) -> Result<Settlement, SettleError> {
-    if credited.epoch() != summary.claim_epoch {
+    if credited.epoch() != summary.pay_epoch {
         return Err(SettleError::Epoch);
     }
     if standings.len() != summary.miners.len()

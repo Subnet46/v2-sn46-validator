@@ -468,9 +468,24 @@ fn a_zero_price_burns_the_epoch_and_carries_every_claim_as_short() {
 
 // ------------------------------------------------------------------ settling
 
+/// What the chain credited for the work of claim epoch `n`: read at the end of its pay epoch,
+/// `n + 1` (C4).
 fn credits(n: u64, list: &[(u16, u64)]) -> Credited {
     let per_miner = list.iter().map(|(h, rao)| (hotkey(*h), AlphaRao::new(*rao))).collect();
-    Credited::new(epoch(n), per_miner, AlphaRao::ZERO).unwrap()
+    Credited::new(epoch(n + 1), per_miner, AlphaRao::ZERO).unwrap()
+}
+
+#[test]
+fn credits_settle_the_claim_epoch_they_paid_through_its_pay_epoch() {
+    // C4: work of epoch 1 is paid by the row submitted in epoch 2, at epoch 2's end. Credits read
+    // then settle epoch 1; credits labelled with the claim epoch itself, or a later one, do not.
+    let b = built(Null, 500_000_000);
+    assert_eq!((b.summary.claim_epoch, b.summary.pay_epoch), (epoch(1), epoch(2)));
+    let at = |n| Credited::new(epoch(n), vec![], AlphaRao::ZERO).unwrap();
+    assert_eq!(settle_epoch(&b.summary, &b.standings, &at(2)).unwrap().epoch, epoch(1));
+    for wrong in [1, 3] {
+        assert_eq!(settle_epoch(&b.summary, &b.standings, &at(wrong)), Err(SettleError::Epoch));
+    }
 }
 
 #[test]
