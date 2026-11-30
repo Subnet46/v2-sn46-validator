@@ -9,7 +9,7 @@ description = "DRAFT: what miners are owed -> a weight row, the carried balance 
 workspace = true
 
 [dependencies]
-sn46-types = { path = "../../../sn46-shared/crates/sn46-types" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "bbe266035f05d87b5b366802a746b0c8bf977e8e" }
 thiserror = "2"
 
 [dev-dependencies]

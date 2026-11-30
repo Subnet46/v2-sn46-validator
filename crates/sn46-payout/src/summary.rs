@@ -10,14 +10,20 @@
 //! rate version), there are no lines about nothing. So two honest builders produce the same
 //! bytes and the hash chain over summaries means something.
 
-use sn46_types::epoch::{ConsensusMode, Credited, EpochSummary, MinerLine, ModelLine, Pool};
-use sn46_types::ids::{EpochId, Hotkey, Uid};
-use sn46_types::units::{Owed, RateCard, TokenCounts, Tokens, Units};
+pub use sn46_types::epoch::Standing;
+use sn46_types::epoch::{
+    ConsensusMode, Credited, EpochSummary, MinerLine, ModelLine, Pool, PoolInputs,
+    SUMMARY_BYTES_MAX, SUMMARY_LINES_MAX, TopUp, Watermarks,
+};
+use sn46_types::ids::{EpochId, Hotkey, Model, RateVersion, Uid};
+use sn46_types::units::{Owed, RateCard, Units};
 
 use crate::carry::{Carried, CarryError, CarryInputs, PoolSplit, carry, entitlement};
 use crate::chain::value;
-use crate::row::{Claim, PayRow, RowInputs, pool_is_consistent, pool_value, row_from_claims};
-use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX};
+use sn46_types::epoch::WeightRow;
+
+use crate::row::{Claim, RowInputs, pool_value, row_from_claims};
+use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX, RATES_MAX};
 
 /// One registered hotkey as the chain has it when the row is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,33 +77,53 @@ impl Metagraph {
         let found = self.payees.binary_search_by_key(hotkey, |payee| payee.hotkey);
         found.ok().and_then(|at| self.payees.get(at)).copied()
     }
+    /// The hotkey holding `uid`, if any. A scan: called once per summary, not per line.
+    pub fn holder(&self, uid: Uid) -> Option<Payee> {
+        self.payees.iter().find(|payee| payee.uid == uid).copied()
+    }
+    /// True when a hotkey of the owner's coldkey holds `uid`: the only UID whose weight the chain
+    /// burns. Any other "burn UID" would pay whoever holds it (overnight review V1).
+    pub fn owner_holds(&self, uid: Uid) -> bool {
+        self.holder(uid).is_some_and(|payee| payee.owner_coldkey)
+    }
 }
 
-/// Whether the row may pay a line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
-    Payable,
-    /// The hotkey holds no UID now. A row naming a UID nobody holds fails as a whole, and one
-    /// naming a UID somebody else holds pays the wrong miner.
-    Deregistered,
-    /// The chain burns what this hotkey earns.
-    OwnerColdkey,
-    /// The line's UID is where the burn goes.
-    BurnUid,
+/// The all-burn row, for when no audited row may be sent: refused unless the owner holds
+/// `burn_uid`, so even the fallback cannot misdirect the pool.
+pub fn burn_row(
+    mode: ConsensusMode,
+    burn_uid: Uid,
+    metagraph: &Metagraph,
+) -> Result<WeightRow, SummaryError> {
+    if !metagraph.owner_holds(burn_uid) {
+        return Err(SummaryError::BurnUidNotOwner);
+    }
+    let row = WeightRow::all_burn(mode, burn_uid);
+    debug_assert!(row.entries().is_empty());
+    debug_assert_eq!(row.burn(), (burn_uid, crate::WEIGHT_MAX));
+    Ok(row)
 }
 
 /// Everything about an epoch that does not come from our own ledger. An auditor reads these from
 /// the chain and from the published rate cards.
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
+    /// The epoch whose work is paid for.
     pub epoch: EpochId,
+    /// The epoch the row is submitted in: the next one (C4).
+    pub pay_epoch: EpochId,
     pub mode: ConsensusMode,
+    /// The ledger rows the epoch covers, as recorded at close.
+    pub watermarks: Watermarks,
+    /// Cash paid against carried balances since the previous epoch; empty while top-ups are off.
+    pub top_ups: &'a [TopUp],
     /// Digest of the previous summary's signed bytes; all zero for the first.
     pub previous: [u8; 32],
     pub pool: Pool,
+    /// Must be held by a hotkey of the owner's coldkey in `metagraph`.
     pub burn_uid: Uid,
     pub metagraph: &'a Metagraph,
-    /// Every rate card a model line may cite.
+    /// Every rate card a model line may cite, one per (model, version), at most `RATES_MAX`.
     pub rates: &'a [RateCard],
 }
 
@@ -115,7 +141,7 @@ pub struct MinerInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltEpoch {
     pub summary: EpochSummary,
-    pub row: PayRow,
+    pub row: WeightRow,
     /// One per line of the summary, same order.
     pub standings: Vec<Standing>,
 }
@@ -131,6 +157,28 @@ pub enum SummaryError {
     Previous,
     #[error("not the pool the chain had")]
     Pool,
+    #[error("not the epoch the row is paid in")]
+    PayEpoch,
+    #[error("not the watermarks the ledger recorded")]
+    Watermarks,
+    #[error("not the burn UID")]
+    BurnUid,
+    #[error("the burn UID is not held by the owner's coldkey")]
+    BurnUidNotOwner,
+    #[error("more rate cards than an epoch may cite")]
+    TooManyRates,
+    #[error("two rate cards for one model and version")]
+    DuplicateRate,
+    #[error("not the top-ups that were paid")]
+    TopUps,
+    #[error("a hotkey has two top-ups")]
+    DuplicateTopUp,
+    #[error("more top-ups than a summary can carry")]
+    TooManyTopUps,
+    #[error("larger than a summary's canonical bytes may be")]
+    TooLarge,
+    #[error("line {line}: not the standing the metagraph gives")]
+    Standing { line: usize },
     #[error("more lines than a summary can carry")]
     TooManyLines,
     #[error("line {line}: lines must ascend by UID, then hotkey")]
@@ -145,8 +193,6 @@ pub enum SummaryError {
     ModelOrder { line: usize },
     #[error("line {line}: a model line without requests")]
     NoRequests { line: usize },
-    #[error("line {line}: impossible token counts")]
-    ImpossibleTokens { line: usize },
     #[error("line {line}: no such rate card")]
     UnknownRate { line: usize },
     #[error("line {line}: owed more than the payout rate times the tokens")]
@@ -166,7 +212,7 @@ pub enum SummaryError {
 /// What an audit recomputed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audited {
-    pub row: PayRow,
+    pub row: WeightRow,
     pub standings: Vec<Standing>,
 }
 
@@ -179,27 +225,82 @@ pub fn build_summary(
     if miners.len() > LINES_MAX {
         return Err(SummaryError::TooManyLines);
     }
+    if let Some(line) = miners.iter().position(|m| m.models.len() > MODEL_LINES_MAX) {
+        return Err(SummaryError::TooManyModelLines { line });
+    }
     let mut lines: Vec<MinerLine> = miners.into_iter().map(|m| draft_line(context, m)).collect();
     lines.sort_unstable_by_key(|line| (line.uid, line.hotkey));
+    // The summary's own bounds, before anything is copied: what is built must parse back.
+    if context.top_ups.len() > SUMMARY_LINES_MAX {
+        return Err(SummaryError::TooManyTopUps);
+    }
+    let mut top_ups = context.top_ups.to_vec();
+    top_ups.sort_unstable_by_key(|t| t.hotkey);
+    check_top_ups(&top_ups)?;
     let mut summary = EpochSummary {
-        epoch: context.epoch,
+        claim_epoch: context.epoch,
+        pay_epoch: context.pay_epoch,
         mode: context.mode,
         previous: context.previous,
+        watermarks: context.watermarks,
         pool: context.pool,
-        miners: lines,
+        burn_uid: context.burn_uid,
         burn_weight: 0,
+        top_ups,
+        miners: lines,
     };
-    let Audited { row, standings } = recompute(&summary, context)?;
+    // Every check once (overnight review V5: they ran three times); the debug pair below is
+    // the only second run.
+    let Evaluated { standings, claims } = evaluate(&summary, context)?;
+    for (line, standing) in summary.miners.iter_mut().zip(&standings) {
+        line.standing = *standing;
+    }
+    let row = row_of(context, &claims)?;
     for (line, standing) in summary.miners.iter_mut().zip(&standings) {
         line.weight = line_weight(&row, line.uid, *standing);
     }
     summary.burn_weight = row.burn().1;
+    check_size(&summary)?;
     // Pair: what was just built passes the audit a stranger would run.
     debug_assert_eq!(
         audit(&summary, context),
         Ok(Audited { row: row.clone(), standings: standings.clone() })
     );
     Ok(BuiltEpoch { summary, row, standings })
+}
+
+/// One top-up per hotkey, in hotkey order: a summary with two for one hotkey would not parse back
+/// (it would not be canonical). Shared by building and auditing.
+fn check_top_ups(top_ups: &[TopUp]) -> Result<(), SummaryError> {
+    if top_ups.len() > SUMMARY_LINES_MAX {
+        return Err(SummaryError::TooManyTopUps);
+    }
+    if top_ups.windows(2).any(|pair| matches!(pair, [a, b] if a.hotkey >= b.hotkey)) {
+        return Err(SummaryError::DuplicateTopUp);
+    }
+    Ok(())
+}
+
+/// The bounds the parser enforces, checked on the structure before anything is serialised, so an
+/// oversized summary is refused without building its bytes.
+fn check_bounds(summary: &EpochSummary) -> Result<(), SummaryError> {
+    if summary.miners.len() > LINES_MAX {
+        return Err(SummaryError::TooManyLines);
+    }
+    if let Some(line) = summary.miners.iter().position(|m| m.models.len() > MODEL_LINES_MAX) {
+        return Err(SummaryError::TooManyModelLines { line });
+    }
+    check_top_ups(&summary.top_ups)
+}
+
+/// A summary whose canonical bytes exceed what `EpochSummary::parse` reads could never be
+/// published or audited from its bytes, so it is refused where it is built and where it is
+/// audited.
+fn check_size(summary: &EpochSummary) -> Result<(), SummaryError> {
+    if summary.to_bytes().len() > SUMMARY_BYTES_MAX {
+        return Err(SummaryError::TooLarge);
+    }
+    Ok(())
 }
 
 /// A line with its sums filled in and no weight yet. Sums that do not fit saturate here and are
@@ -215,11 +316,20 @@ fn draft_line(context: &Context<'_>, miner: MinerInput) -> MinerLine {
     let uid = context.metagraph.find(&hotkey).map_or(last_uid, |payee| payee.uid);
     debug_assert!(claim >= balance_before);
     debug_assert!(claim >= owed);
-    MinerLine { hotkey, uid, balance_before, owed, claim, weight: 0, models }
+    MinerLine {
+        hotkey,
+        uid,
+        standing: Standing::Payable,
+        balance_before,
+        owed,
+        claim,
+        weight: 0,
+        models,
+    }
 }
 
 /// The weight a line must carry given the row.
-fn line_weight(row: &PayRow, uid: Uid, standing: Standing) -> u16 {
+fn line_weight(row: &WeightRow, uid: Uid, standing: Standing) -> u16 {
     debug_assert!(standing != Standing::Payable || uid != row.burn().0);
     match standing {
         Standing::Payable => row.weight_of(uid),
@@ -230,6 +340,8 @@ fn line_weight(row: &PayRow, uid: Uid, standing: Standing) -> u16 {
 /// Recomputes a summary from nothing but its own lines and the context, and refuses it unless
 /// every figure in it is the one recomputed.
 pub fn audit(summary: &EpochSummary, context: &Context<'_>) -> Result<Audited, SummaryError> {
+    check_bounds(summary)?;
+    check_size(summary)?;
     let audited = recompute(summary, context)?;
     debug_assert_eq!(audited.standings.len(), summary.miners.len());
     for (index, (line, standing)) in summary.miners.iter().zip(&audited.standings).enumerate() {
@@ -244,38 +356,101 @@ pub fn audit(summary: &EpochSummary, context: &Context<'_>) -> Result<Audited, S
     Ok(audited)
 }
 
-/// Everything but the weights: the header, the order, every line's sums and standing, and the
-/// row those give.
-fn recompute(summary: &EpochSummary, context: &Context<'_>) -> Result<Audited, SummaryError> {
+/// What the checks found: every line's standing and the claims the row pays.
+struct Evaluated {
+    standings: Vec<Standing>,
+    claims: Vec<Claim>,
+}
+
+/// The header, the order and every line, each checked once: the standing every line earns from
+/// the metagraph and the claims of the payable ones. Does not look at the standings the lines
+/// carry; `recompute` compares those.
+fn evaluate(summary: &EpochSummary, context: &Context<'_>) -> Result<Evaluated, SummaryError> {
     check_header(summary, context)?;
     check_order(summary)?;
+    let rates = rate_table(context.rates)?;
     let mut standings = Vec::with_capacity(summary.miners.len());
     let mut claims = Vec::with_capacity(summary.miners.len());
     for (index, line) in summary.miners.iter().enumerate() {
-        let standing = check_line(index, line, context)?;
+        let standing = check_line(index, line, context.metagraph, context.burn_uid, &rates)?;
         if standing == Standing::Payable {
             claims.push(Claim { uid: line.uid, amount: line.claim });
         }
         standings.push(standing);
     }
-    let inputs = RowInputs {
-        mode: context.mode,
-        pool: context.pool,
-        burn_uid: context.burn_uid,
-        claims: &claims,
-    };
+    debug_assert_eq!(standings.len(), summary.miners.len());
+    debug_assert!(claims.len() <= standings.len());
+    Ok(Evaluated { standings, claims })
+}
+
+/// The row the payable claims give.
+fn row_of(context: &Context<'_>, claims: &[Claim]) -> Result<WeightRow, SummaryError> {
+    let inputs =
+        RowInputs { mode: context.mode, pool: context.pool, burn_uid: context.burn_uid, claims };
     // Cannot fail: payable lines are lines of distinct registered hotkeys, and a metagraph has at
     // most `PAYEES_MAX` of those.
     debug_assert!(claims.len() <= PAYEES_MAX);
     let built = row_from_claims(&inputs).map_err(|_| SummaryError::TooManyLines)?;
     debug_assert!(built.excluded.is_empty(), "payable lines have distinct UIDs, none the burn's");
-    debug_assert_eq!(standings.len(), summary.miners.len());
-    Ok(Audited { row: built.row, standings })
+    debug_assert!(context.metagraph.owner_holds(built.row.burn().0), "checked in the header");
+    Ok(built.row)
+}
+
+/// Everything but the weights: the header, the order, every line's sums and standing, and the
+/// row those give.
+fn recompute(summary: &EpochSummary, context: &Context<'_>) -> Result<Audited, SummaryError> {
+    let Evaluated { standings, claims } = evaluate(summary, context)?;
+    let wrong = summary.miners.iter().zip(&standings).position(|(line, s)| line.standing != *s);
+    if let Some(line) = wrong {
+        return Err(SummaryError::Standing { line });
+    }
+    let row = row_of(context, &claims)?;
+    debug_assert_eq!(row.burn().0, context.burn_uid);
+    Ok(Audited { row, standings })
+}
+
+/// The rate cards sorted by (model, version) for lookup; refused when there are too many or two
+/// share a key (overnight review V6: the lookup was a scan per model line, over any number).
+fn rate_table(rates: &[RateCard]) -> Result<Vec<RateCard>, SummaryError> {
+    if rates.len() > RATES_MAX {
+        return Err(SummaryError::TooManyRates);
+    }
+    let mut table = rates.to_vec();
+    table.sort_unstable_by_key(rate_key);
+    if !table.is_sorted_by(|a, b| rate_key(a) < rate_key(b)) {
+        return Err(SummaryError::DuplicateRate);
+    }
+    debug_assert_eq!(table.len(), rates.len());
+    Ok(table)
+}
+
+fn rate_key(card: &RateCard) -> (Model, RateVersion) {
+    (card.model(), card.version())
 }
 
 fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), SummaryError> {
-    if summary.epoch != context.epoch {
+    if summary.claim_epoch != context.epoch {
         return Err(SummaryError::Epoch);
+    }
+    // Work of epoch N is paid in N+1, never later (ADR 0009).
+    if summary.pay_epoch != context.pay_epoch
+        || !summary.pay_epoch.immediately_follows(&summary.claim_epoch)
+    {
+        return Err(SummaryError::PayEpoch);
+    }
+    if summary.watermarks != context.watermarks {
+        return Err(SummaryError::Watermarks);
+    }
+    if summary.burn_uid != context.burn_uid {
+        return Err(SummaryError::BurnUid);
+    }
+    if !context.metagraph.owner_holds(context.burn_uid) {
+        return Err(SummaryError::BurnUidNotOwner);
+    }
+    let mut paid = context.top_ups.to_vec();
+    paid.sort_unstable_by_key(|t| t.hotkey);
+    if summary.top_ups != paid {
+        return Err(SummaryError::TopUps);
     }
     if summary.mode != context.mode {
         return Err(SummaryError::Mode);
@@ -286,8 +461,12 @@ fn check_header(summary: &EpochSummary, context: &Context<'_>) -> Result<(), Sum
     if summary.pool != context.pool {
         return Err(SummaryError::Pool);
     }
-    // A pool read from JSON can carry a value its own inputs do not give.
-    if !pool_is_consistent(&summary.pool) {
+    // A pool that saturated cannot be read back from its inputs, so it cannot be published.
+    let inputs = PoolInputs {
+        alpha_rao: summary.pool.alpha_rao(),
+        units_per_alpha: summary.pool.units_per_alpha(),
+    };
+    if Pool::try_new(inputs).is_err() {
         return Err(SummaryError::Pool);
     }
     if summary.miners.len() > LINES_MAX {
@@ -320,12 +499,14 @@ fn check_order(summary: &EpochSummary) -> Result<(), SummaryError> {
 fn check_line(
     index: usize,
     line: &MinerLine,
-    context: &Context<'_>,
+    metagraph: &Metagraph,
+    burn_uid: Uid,
+    rates: &[RateCard],
 ) -> Result<Standing, SummaryError> {
     if line.models.is_empty() && line.balance_before == Owed::ZERO {
         return Err(SummaryError::EmptyLine { line: index });
     }
-    let owed = check_models(index, line, context)?;
+    let owed = check_models(index, line, rates)?;
     if line.owed != owed {
         return Err(SummaryError::OwedSum { line: index });
     }
@@ -333,13 +514,13 @@ fn check_line(
         return Err(SummaryError::Claim { line: index });
     }
     debug_assert!(line.claim >= line.owed);
-    let Some(payee) = context.metagraph.find(&line.hotkey) else {
+    let Some(payee) = metagraph.find(&line.hotkey) else {
         return Ok(Standing::Deregistered);
     };
     if payee.uid != line.uid {
         return Err(SummaryError::Uid { line: index });
     }
-    if line.uid == context.burn_uid {
+    if line.uid == burn_uid {
         return Ok(Standing::BurnUid);
     }
     if payee.owner_coldkey {
@@ -348,12 +529,10 @@ fn check_line(
     Ok(Standing::Payable)
 }
 
-/// The model lines of one miner: ordered, each within its rate card. Returns their sum.
-fn check_models(
-    index: usize,
-    line: &MinerLine,
-    context: &Context<'_>,
-) -> Result<Owed, SummaryError> {
+/// The model lines of one miner: ordered, each within its rate card (`rates` from
+/// `rate_table`). Returns their sum.
+fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Owed, SummaryError> {
+    debug_assert!(rates.is_sorted_by(|a, b| rate_key(a) < rate_key(b)));
     if line.models.len() > MODEL_LINES_MAX {
         return Err(SummaryError::TooManyModelLines { line: index });
     }
@@ -365,16 +544,9 @@ fn check_models(
         if model.requests == 0 {
             return Err(SummaryError::NoRequests { line: index });
         }
-        let counts = TokenCounts {
-            prompt: model.prompt,
-            cached: model.cached,
-            completion: model.completion,
-            reasoning: 0,
-        };
-        let tokens =
-            Tokens::new(counts).map_err(|_| SummaryError::ImpossibleTokens { line: index })?;
-        let card =
-            context.rates.iter().find(|c| c.model() == model.model && c.version() == model.rate);
+        let tokens = model.tokens;
+        let found = rates.binary_search_by_key(&(model.model, model.rate), rate_key);
+        let card = found.ok().and_then(|at| rates.get(at));
         let card = card.ok_or(SummaryError::UnknownRate { line: index })?;
         if model.owed > card.payout().priced(tokens) {
             return Err(SummaryError::OwedAboveRate { line: index });
@@ -402,6 +574,8 @@ pub struct SettledLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub epoch: EpochId,
+    /// The ledger rows the settled summary covered: the next must start where these end.
+    pub watermarks: Watermarks,
     /// One per line of the summary, same order.
     pub lines: Vec<SettledLine>,
     /// Alpha credited to hotkeys the summary has no line for. Not ours to account for, but worth
@@ -413,12 +587,10 @@ pub struct Settlement {
 pub enum SettleError {
     #[error("the credits are for another epoch")]
     Epoch,
-    #[error("not one standing per line")]
+    #[error("not the standings the summary's lines carry")]
     Standings,
     #[error("more credits than a subnet has UIDs")]
     TooManyCredits,
-    #[error("a hotkey is credited twice")]
-    DuplicateCredit,
     #[error("a hotkey has two lines: the summary was never audited")]
     DuplicateHotkey,
     #[error("line {line}: claim is not balance plus owed: the summary was never audited")]
@@ -434,7 +606,8 @@ impl Settlement {
         line.map_or(Owed::ZERO, |line| line.carried.balance_after)
     }
     pub fn debug_check(&self, summary: &EpochSummary) {
-        debug_assert_eq!(self.epoch, summary.epoch);
+        debug_assert_eq!(self.epoch, summary.claim_epoch);
+        debug_assert_eq!(self.watermarks, summary.watermarks);
         debug_assert_eq!(self.lines.len(), summary.miners.len());
         for (settled, line) in self.lines.iter().zip(&summary.miners) {
             debug_assert_eq!(settled.hotkey, line.hotkey);
@@ -445,16 +618,19 @@ impl Settlement {
 }
 
 /// Settles an audited summary against the chain's credits. `standings` are the ones `audit` (or
-/// `build_summary`) returned for this summary.
+/// `build_summary`) returned for this summary, and must be the ones its lines carry: who is
+/// entitled is never the caller's to change (overnight review V3).
 pub fn settle_epoch(
     summary: &EpochSummary,
     standings: &[Standing],
     credited: &Credited,
 ) -> Result<Settlement, SettleError> {
-    if credited.epoch != summary.epoch {
+    if credited.epoch() != summary.claim_epoch {
         return Err(SettleError::Epoch);
     }
-    if standings.len() != summary.miners.len() {
+    if standings.len() != summary.miners.len()
+        || summary.miners.iter().zip(standings).any(|(line, standing)| line.standing != *standing)
+    {
         return Err(SettleError::Standings);
     }
     if has_duplicate_hotkeys(summary) {
@@ -489,23 +665,25 @@ pub fn settle_epoch(
         lines.push(SettledLine { hotkey: line.hotkey, credited: credit, carried });
     }
     let all = credits.iter().fold(0u64, |sum, (_, rao)| sum.saturating_add(*rao));
-    let settlement =
-        Settlement { epoch: summary.epoch, lines, stray_alpha_rao: all.saturating_sub(matched) };
+    let settlement = Settlement {
+        epoch: summary.claim_epoch,
+        watermarks: summary.watermarks,
+        lines,
+        stray_alpha_rao: all.saturating_sub(matched),
+    };
     settlement.debug_check(summary);
     Ok(settlement)
 }
 
 /// The credits sorted by hotkey, refused if a hotkey appears twice.
+/// `Credited` is sorted with no hotkey twice by construction (T8); this only bounds it.
 fn sorted_credits(credited: &Credited) -> Result<Vec<(Hotkey, u64)>, SettleError> {
-    if credited.per_miner.len() > CREDITS_MAX {
+    if credited.per_miner().len() > CREDITS_MAX {
         return Err(SettleError::TooManyCredits);
     }
-    let mut credits = credited.per_miner.clone();
-    credits.sort_unstable_by_key(|(hotkey, _)| *hotkey);
-    if !credits.is_sorted_by(|a, b| a.0 < b.0) {
-        return Err(SettleError::DuplicateCredit);
-    }
-    debug_assert_eq!(credits.len(), credited.per_miner.len());
+    let credits: Vec<(Hotkey, u64)> =
+        credited.per_miner().iter().map(|(hotkey, rao)| (*hotkey, rao.get())).collect();
+    debug_assert!(credits.is_sorted_by(|a, b| a.0 < b.0), "sorted and unique by construction");
     Ok(credits)
 }
 
@@ -516,8 +694,6 @@ fn sorted_credits(credited: &Credited) -> Result<Vec<(Hotkey, u64)>, SettleError
 pub struct LinkInputs<'a> {
     /// The earlier epoch, settled.
     pub settlement: &'a Settlement,
-    /// Cash paid against balances between the two epochs. One entry per hotkey at most.
-    pub top_ups: &'a [(Hotkey, Owed)],
     pub next: &'a EpochSummary,
 }
 
@@ -525,6 +701,8 @@ pub struct LinkInputs<'a> {
 pub enum LinkError {
     #[error("the next summary is not for a later epoch of the same subnet")]
     Epoch,
+    #[error("the next summary's ledger rows do not start where the earlier one's ended")]
+    Watermarks,
     #[error("a hotkey has two lines in the next summary: it never passed an audit")]
     DuplicateHotkey,
     #[error("a hotkey has two lines in the settlement: it did not come from `settle_epoch`")]
@@ -545,15 +723,21 @@ pub enum LinkError {
 /// settled balance less any cash top-up, zero for a miner the earlier epoch did not know, and no
 /// balance silently dropped.
 pub fn audit_link(inputs: &LinkInputs<'_>) -> Result<(), LinkError> {
-    let LinkInputs { settlement, top_ups, next } = *inputs;
-    if !next.epoch.follows(&settlement.epoch) {
+    let LinkInputs { settlement, next } = *inputs;
+    if !next.claim_epoch.follows(&settlement.epoch) {
         return Err(LinkError::Epoch);
+    }
+    // Overlapping rows would be paid twice, a gap never (overnight review V2). The epochs may
+    // skip: a validator that was down closes the next epoch over every row since.
+    if !next.watermarks.follows(&settlement.watermarks) {
+        return Err(LinkError::Watermarks);
     }
     if has_duplicate_hotkeys(next) {
         // Two lines for one hotkey could each "find" the same balance and hide a dropped one.
         return Err(LinkError::DuplicateHotkey);
     }
-    let expected = expected_balances(settlement, top_ups)?;
+    let top_ups: Vec<(Hotkey, Owed)> = next.top_ups.iter().map(|t| (t.hotkey, t.amount)).collect();
+    let expected = expected_balances(settlement, &top_ups)?;
     let mut found = 0usize;
     for (index, line) in next.miners.iter().enumerate() {
         let at = expected.binary_search_by_key(&line.hotkey, |(hotkey, _)| *hotkey);

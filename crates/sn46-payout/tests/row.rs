@@ -8,11 +8,9 @@ mod common;
 use common::{Lcg, MODES, TOP, build, claims, owed, pool_of, uid, weights};
 use sn46_payout::PAYEES_MAX;
 use sn46_payout::chain::{Submitted, apportion, max_upscale, realised, realised_raw, value};
-use sn46_payout::row::{
-    BuildError, Exclusion, PayRow, PayRowError, RowInputs, pool_value, row_from_claims,
-};
+use sn46_payout::row::{BuildError, Exclusion, RowInputs, pool_value, row_from_claims};
 use sn46_types::epoch::ConsensusMode::{Null, Yuma};
-use sn46_types::epoch::{Pool, PoolInputs, RowError};
+use sn46_types::epoch::{Pool, PoolInputs, RowError, RowShape, WeightRow};
 use sn46_types::units::Units;
 
 // ------------------------------------------------------------------ how many payees
@@ -21,7 +19,7 @@ use sn46_types::units::Units;
 fn no_payees_is_the_all_burn_row() {
     for mode in MODES {
         let built = build(mode, pool_of(1_000_000), 0, &[]);
-        assert_eq!(built.row, PayRow::all_burn(mode, uid(0)));
+        assert_eq!(built.row, WeightRow::all_burn(mode, uid(0)));
         assert_eq!(built.row.sum(), 65_535);
     }
 }
@@ -30,7 +28,7 @@ fn no_payees_is_the_all_burn_row() {
 fn claims_of_zero_are_the_all_burn_row() {
     for mode in MODES {
         let built = build(mode, pool_of(1_000_000), 0, &[(1, 0), (2, 0), (3, 0)]);
-        assert_eq!(built.row, PayRow::all_burn(mode, uid(0)));
+        assert_eq!(built.row, WeightRow::all_burn(mode, uid(0)));
         assert!(built.excluded.is_empty());
     }
 }
@@ -136,7 +134,7 @@ fn one_claim_dwarfs_the_rest() {
 fn claims_of_one_unit_against_a_huge_pool_all_burn() {
     for mode in MODES {
         let built = build(mode, pool_of(u64::MAX), 0, &equal_claims(300, 1));
-        assert_eq!(built.row, PayRow::all_burn(mode, uid(0)), "every weight rounds to zero");
+        assert_eq!(built.row, WeightRow::all_burn(mode, uid(0)), "every weight rounds to zero");
     }
 }
 
@@ -164,7 +162,7 @@ fn a_pool_worth_nothing_is_all_burn_even_with_claims() {
     for pool in [no_alpha, no_price, under_a_unit] {
         for mode in MODES {
             let built = build(mode, pool, 0, &[(1, 500), (2, 900)]);
-            assert_eq!(built.row, PayRow::all_burn(mode, uid(0)));
+            assert_eq!(built.row, WeightRow::all_burn(mode, uid(0)));
         }
     }
 }
@@ -197,12 +195,12 @@ fn every_weight_rounding_to_zero_is_all_burn_never_empty() {
     // Null: a claim gets a weight only from pool / 65,535 upward.
     let pool = pool_of(65_535 * 1_000);
     let null = build(Null, pool, 0, &[(1, 999), (2, 999), (3, 1)]);
-    assert_eq!(null.row, PayRow::all_burn(Null, uid(0)));
+    assert_eq!(null.row, WeightRow::all_burn(Null, uid(0)));
     let null = build(Null, pool, 0, &[(1, 999), (2, 1_000), (3, 1)]);
     assert_eq!(null.row.entries(), &[(uid(2), 1)]);
     // Yuma: the step is one 65,535th of the burn, which is a little less than the pool.
     let yuma = build(Yuma, pool, 0, &[(1, 999), (2, 999), (3, 1)]);
-    assert_eq!(yuma.row, PayRow::all_burn(Yuma, uid(0)));
+    assert_eq!(yuma.row, WeightRow::all_burn(Yuma, uid(0)));
     let yuma = build(Yuma, pool, 0, &[(1, 999), (2, 1_000), (3, 1)]);
     assert_eq!(yuma.row.entries(), &[(uid(2), 1)]);
     assert_eq!(yuma.row.burn().1, TOP);
@@ -526,37 +524,36 @@ fn paid_alpha_valued_at_the_pool_price_never_exceeds_the_claim() {
 #[test]
 fn pay_row_refuses_what_is_not_a_row_for_its_mode() {
     let u = uid;
-    assert_eq!(PayRow::new(Null, vec![], (u(0), 0)), Err(PayRowError::Sum));
-    assert_eq!(PayRow::new(Yuma, vec![], (u(0), 0)), Err(PayRowError::NotMaxUpscaled));
-    assert_eq!(PayRow::new(Null, vec![(u(1), 10)], (u(0), 10)), Err(PayRowError::Sum));
+    assert_eq!(WeightRow::for_mode(Null, vec![], (u(0), 0)), Err(RowError::Sum));
+    assert_eq!(WeightRow::for_mode(Yuma, vec![], (u(0), 0)), Err(RowError::NotMaxUpscaled));
+    assert_eq!(WeightRow::for_mode(Null, vec![(u(1), 10)], (u(0), 10)), Err(RowError::Sum));
     assert_eq!(
-        PayRow::new(Yuma, vec![(u(1), 10)], (u(0), 65_525)),
-        Err(PayRowError::NotMaxUpscaled)
+        WeightRow::for_mode(Yuma, vec![(u(1), 10)], (u(0), 65_525)),
+        Err(RowError::NotMaxUpscaled)
     );
-    assert_eq!(PayRow::new(Null, vec![(u(1), TOP)], (u(0), TOP)), Err(PayRowError::Sum));
+    assert_eq!(WeightRow::for_mode(Null, vec![(u(1), TOP)], (u(0), TOP)), Err(RowError::Sum));
     let twice = vec![(u(1), 5), (u(1), 5)];
-    assert_eq!(PayRow::new(Null, twice, (u(0), 65_525)), Err(PayRowError::Duplicate));
-    assert_eq!(PayRow::new(Yuma, vec![(u(0), 5)], (u(0), TOP)), Err(PayRowError::BurnIsPayee));
+    assert_eq!(WeightRow::for_mode(Null, twice, (u(0), 65_525)), Err(RowError::Duplicate));
+    assert_eq!(WeightRow::for_mode(Yuma, vec![(u(0), 5)], (u(0), TOP)), Err(RowError::BurnIsPayee));
     let many: Vec<_> = (1..=4_097).map(|n| (u(n), 1)).collect();
-    assert_eq!(PayRow::new(Yuma, many, (u(0), TOP)), Err(PayRowError::TooManyEntries));
-    let row = PayRow::new(Yuma, vec![(u(9), TOP), (u(3), 0), (u(2), 35)], (u(0), 400)).unwrap();
+    assert_eq!(WeightRow::for_mode(Yuma, many, (u(0), TOP)), Err(RowError::TooManyEntries));
+    let row =
+        WeightRow::for_mode(Yuma, vec![(u(9), TOP), (u(3), 0), (u(2), 35)], (u(0), 400)).unwrap();
     assert_eq!(row.entries(), &[(u(2), 35), (u(9), TOP)], "sorted, zero weights dropped");
     assert_eq!((row.sum(), row.largest()), (65_970, TOP));
     assert_eq!((row.weight_of(u(2)), row.weight_of(u(3)), row.weight_of(u(0))), (35, 0, 400));
 }
 
 #[test]
-fn only_some_rows_fit_the_shared_weight_row_type() {
-    // Every Null row does.
+fn every_row_is_the_shared_weight_row_in_the_shape_of_its_mode() {
+    // Closed: the shared `WeightRow` holds Yuma rows (largest entry 65,535) as well as Null rows
+    // (sum 65,535), so the payout's own row type is gone.
     let null = build(Null, pool_of(1_000_000), 0, &[(1, 600_000), (2, 300_000)]);
-    let shared = null.row.to_weight_row().unwrap();
-    assert_eq!((shared.entries(), shared.burn()), (null.row.entries(), null.row.burn()));
-    // A Yuma row with one non-zero entry does.
-    assert!(PayRow::all_burn(Yuma, uid(0)).to_weight_row().is_ok());
-    assert!(build(Yuma, pool_of(10), 0, &[(1, 50)]).row.to_weight_row().is_ok());
-    // Any other Yuma row does not: `WeightRow` insists on a sum of 65,535 (see the findings).
+    assert_eq!((null.row.shape(), null.row.sum()), (RowShape::SumsToFull, 65_535));
     let yuma = build(Yuma, pool_of(1_000_000), 0, &[(1, 600_000), (2, 300_000)]);
-    assert_eq!(yuma.row.to_weight_row(), Err(RowError::Sum));
+    assert_eq!((yuma.row.shape(), yuma.row.largest()), (RowShape::MaxIsFull, TOP));
+    assert!(yuma.row.sum() > 65_535);
+    assert_eq!(WeightRow::all_burn(Yuma, uid(0)).mode(), Yuma);
 }
 
 #[test]

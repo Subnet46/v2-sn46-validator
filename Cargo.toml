@@ -27,3 +27,12 @@ cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 cast_possible_wrap = "warn"
 cognitive_complexity = "warn"
+
+# The canary build (L4, ADR 0010): release code with debug assertions and overflow checks on, run
+# on one router and in the dev proxy image, so assertions meet real traffic. A tripped assertion
+# fails one request, never the process.
+[profile.canary]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+panic = "unwind"

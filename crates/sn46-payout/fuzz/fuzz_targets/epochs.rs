@@ -21,7 +21,7 @@ use sn46_payout::summary::{
     Context, LinkError, LinkInputs, Metagraph, MinerInput, Payee, Settlement, Standing,
     SummaryError, audit, audit_link, build_summary, settle_epoch,
 };
-use sn46_types::epoch::{ConsensusMode, Credited, Pool, PoolInputs};
+use sn46_types::epoch::{AlphaRao, ConsensusMode, Credited, Pool, PoolInputs, TopUp, Watermarks};
 use sn46_types::ids::Hotkey;
 use sn46_types::units::{Owed, Units};
 
@@ -77,7 +77,7 @@ struct Books {
     /// hotkey number -> UID
     holders: BTreeMap<u16, u16>,
     last: Option<Settlement>,
-    top_ups: Vec<(Hotkey, Owed)>,
+    top_ups: Vec<TopUp>,
     earned: u128,
     applied: u128,
     topped_up: u128,
@@ -155,6 +155,10 @@ fn run_epoch(
     let pool = Pool::new(PoolInputs { alpha_rao, units_per_alpha });
     let ctx = Context {
         epoch: epoch(round),
+        pay_epoch: epoch(round + 1),
+        // Round r covers ledger rows (10 r, 10 r + 10]: each starts where the last ended.
+        watermarks: Watermarks::new(round * 10, round * 10 + 10).unwrap(),
+        top_ups: &books.top_ups,
         mode,
         previous: [round as u8; 32],
         pool,
@@ -162,6 +166,12 @@ fn run_epoch(
         metagraph: &graph,
         rates: &rates,
     };
+    if Pool::try_new(PoolInputs { alpha_rao, units_per_alpha }).is_err() {
+        // A pool that saturated cannot be read back from its inputs: never published.
+        let got = build_summary(&ctx, miners);
+        assert!(matches!(got, Err(SummaryError::Pool | SummaryError::Claim { .. })), "{got:?}");
+        return false;
+    }
     if !fits {
         // A claim above u64::MAX units: refused, and named as the claim, never capped.
         assert!(matches!(build_summary(&ctx, miners), Err(SummaryError::Claim { .. })));
@@ -174,7 +184,7 @@ fn run_epoch(
     let audited = audit(&built.summary, &ctx).expect("a built summary passes its audit");
     assert_eq!((&audited.row, &audited.standings), (&built.row, &built.standings));
     if let Some(last) = &books.last {
-        let link = LinkInputs { settlement: last, top_ups: &books.top_ups, next: &built.summary };
+        let link = LinkInputs { settlement: last, next: &built.summary };
         assert_eq!(audit_link(&link), Ok(()), "the next summary starts from the last balances");
         tampered_links_are_refused(&link, round);
     }
@@ -202,7 +212,8 @@ fn run_epoch(
         }
         per_miner = seen.into_iter().map(|(n, rao)| (hotkey(n), rao)).collect();
     }
-    let credited = Credited { epoch: epoch(round), per_miner, burned_alpha_rao: 0 };
+    let per_miner = per_miner.into_iter().map(|(h, rao)| (h, AlphaRao::new(rao))).collect();
+    let credited = Credited::new(epoch(round), per_miner, AlphaRao::ZERO).unwrap();
     let settlement = settle_epoch(&built.summary, &built.standings, &credited).expect("settles");
     let pool_units = pool_value(&pool);
     let payable_total: u128 = built
@@ -261,14 +272,14 @@ fn run_epoch(
     for (n, cash) in shape.top_ups.iter().take(8) {
         let n = miner_of(*n);
         let Some(balance) = books.balances.get_mut(&n) else { continue };
-        if books.top_ups.iter().any(|(h, _)| *h == hotkey(n)) {
+        if books.top_ups.iter().any(|t| t.hotkey == hotkey(n)) {
             continue;
         }
         let paid = top_up(owed(*balance), Units::new(cash.resolve(*balance, hint)));
         *balance = paid.balance_after.units().get();
         books.topped_up += u128::from(paid.paid.units().get());
         if paid.paid != Owed::ZERO {
-            books.top_ups.push((hotkey(n), paid.paid));
+            books.top_ups.push(TopUp { hotkey: hotkey(n), amount: paid.paid });
         }
     }
     books.balances.retain(|_, balance| *balance > 0);
@@ -292,6 +303,13 @@ fn tampered_links_are_refused(link: &LinkInputs<'_>, round: u64) {
         audit_link(&LinkInputs { next: &nudged, ..*link }),
         Err(LinkError::Balance { line: at })
     );
+    // Rows paid twice or never: watermarks that overlap the last epoch's or leave a gap.
+    let mut shifted = link.next.clone();
+    let (from, to) = (shifted.watermarks.from_seq(), shifted.watermarks.to_seq());
+    for from in [from.wrapping_sub(1), from.wrapping_add(1)] {
+        shifted.watermarks = Watermarks::new(from, to.max(from)).unwrap();
+        assert_eq!(audit_link(&LinkInputs { next: &shifted, ..*link }), Err(LinkError::Watermarks));
+    }
     let mut dropped = link.next.clone();
     let gone = dropped.miners.remove(at);
     let refused = audit_link(&LinkInputs { next: &dropped, ..*link });
