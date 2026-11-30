@@ -14,7 +14,7 @@ use sn46_types::ids::Uid;
 use sn46_types::units::Units;
 
 use crate::WEIGHT_MAX;
-use crate::row::PayRow;
+use sn46_types::epoch::WeightRow;
 
 const RAO_PER_ALPHA: u128 = 1_000_000_000;
 
@@ -99,7 +99,7 @@ impl Realised {
     }
 }
 
-/// A row as submitted, before the chain has looked at it. Unlike `PayRow` its weights may be
+/// A row as submitted, before the chain has looked at it. Unlike `WeightRow` its weights may be
 /// anything: all zero, summing to anything, largest entry anywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Submitted<'a> {
@@ -125,13 +125,13 @@ pub fn realised_raw(submitted: &Submitted<'_>, pool: u64) -> Option<Realised> {
     Some(realised)
 }
 
-/// What one of our rows pays out of a pool. Never `None`: a `PayRow` is never empty.
-pub fn realised(row: &PayRow, pool: u64) -> Realised {
+/// What one of our rows pays out of a pool. Never `None`: a `WeightRow` is never empty.
+pub fn realised(row: &WeightRow, pool: u64) -> Realised {
     row.debug_check();
     let submitted = Submitted { mode: row.mode(), entries: row.entries(), burn: row.burn() };
     let all_burned = Realised { miners: Vec::new(), burned: pool, dust: 0 };
     let realised = realised_raw(&submitted, pool);
-    debug_assert!(realised.is_some(), "a PayRow always has weight in it");
+    debug_assert!(realised.is_some(), "a WeightRow always has weight in it");
     realised.unwrap_or(all_burned)
 }
 

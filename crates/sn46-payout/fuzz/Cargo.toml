@@ -18,7 +18,7 @@ num-bigint = "0.4"
 num-integer = "0.1"
 num-traits = "0.2"
 sn46-payout = { path = ".." }
-sn46-types = { path = "../../sn46-types" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "bbe266035f05d87b5b366802a746b0c8bf977e8e" }
 
 # Fuzzing is where debug_assert! earns its keep: optimised code, assertions and overflow checks on.
 [profile.release]

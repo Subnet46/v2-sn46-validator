@@ -3,17 +3,17 @@
 //! equals `round(w x 65,535 / largest)` (halves up) in big integers, and is the identity on its
 //! own output; apportioning never pays out more than the pool, leaves less than one unit per
 //! entry as dust, equals `floor(pool x w / sum)` in big integers, and is `None` exactly for an
-//! empty or all-zero row. And `PayRow::new` accepts any weights exactly when they are a row for the
-//! mode (Yuma: largest is 65,535; Null: sum is 65,535).
+//! empty or all-zero row. And `WeightRow::new` accepts any weights exactly when they are a row for
+//! the mode (Yuma: largest is 65,535; Null: sum is 65,535).
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use num_bigint::BigUint;
 use sn46_payout::chain::{apportion, max_upscale, realised};
-use sn46_payout::row::{PayRow, PayRowError};
 use sn46_types::epoch::ConsensusMode;
+use sn46_types::epoch::{RowError, WeightRow};
 use sn46_types::ids::Uid;
 
-/// Any weights as a `PayRow`: accepted exactly when they are a row for the mode, and then the
+/// Any weights as a `WeightRow`: accepted exactly when they are a row for the mode, and then the
 /// row pays out the whole pool and reads back from the chain sorted and non-empty.
 fn as_pay_row(pool: u64, weights: &[u16]) {
     let Some((burn, miners)) = weights.split_last() else { return };
@@ -23,17 +23,17 @@ fn as_pay_row(pool: u64, weights: &[u16]) {
     let largest = weights.iter().copied().max().unwrap_or(0);
     let paying = miners.iter().filter(|w| **w > 0).count();
     for mode in [ConsensusMode::Yuma, ConsensusMode::Null] {
-        let made = PayRow::new(mode, entries.clone(), (Uid::new(u16::MAX), *burn));
+        let made = WeightRow::for_mode(mode, entries.clone(), (Uid::new(u16::MAX), *burn));
         let fits = match mode {
             ConsensusMode::Yuma => largest == u16::MAX,
             ConsensusMode::Null => sum == 65_535,
         };
         let want = if paying > 4_096 {
-            Some(PayRowError::TooManyEntries)
+            Some(RowError::TooManyEntries)
         } else if !fits && mode == ConsensusMode::Yuma {
-            Some(PayRowError::NotMaxUpscaled)
+            Some(RowError::NotMaxUpscaled)
         } else if !fits {
-            Some(PayRowError::Sum)
+            Some(RowError::Sum)
         } else {
             None
         };
@@ -43,7 +43,6 @@ fn as_pay_row(pool: u64, weights: &[u16]) {
         assert_eq!(row.entries().len(), paying);
         let stored = row.stored();
         assert!(!stored.is_empty() && stored.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert_eq!(row.to_weight_row().is_ok(), sum == 65_535);
         let paid = realised(&row, pool);
         let out: u128 = paid.miners.iter().map(|(_, share)| u128::from(*share)).sum();
         assert_eq!(out + u128::from(paid.burned) + u128::from(paid.dust), u128::from(pool));

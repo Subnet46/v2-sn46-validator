@@ -10,13 +10,16 @@ use common::{
 use sn46_payout::carry::CarryError;
 use sn46_payout::chain::realised;
 use sn46_payout::summary::{
-    BuiltEpoch, LinkError, LinkInputs, Metagraph, MetagraphError, MinerInput, Payee, SettleError,
-    Standing, SummaryError, audit, audit_link, build_summary, settle_epoch,
+    BuiltEpoch, Context, LinkError, LinkInputs, Metagraph, MetagraphError, MinerInput, Payee,
+    SettleError, Standing, SummaryError, audit, audit_link, build_summary, burn_row, settle_epoch,
 };
 use sn46_types::epoch::ConsensusMode::{Null, Yuma};
-use sn46_types::epoch::{ConsensusMode, Credited, EpochSummary};
+use sn46_types::epoch::{
+    AlphaRao, ConsensusMode, Credited, CreditedError, EpochSummary, ModelLine, Pool, PoolInputs,
+    TopUp, Watermarks,
+};
 use sn46_types::ids::RateVersion;
-use sn46_types::units::Units;
+use sn46_types::units::{RateCard, TokenCounts, Tokens, Units};
 
 /// Three miners: one carrying a balance, one new, one who only carries.
 fn inputs() -> Vec<MinerInput> {
@@ -24,9 +27,7 @@ fn inputs() -> Vec<MinerInput> {
     first.models.push(sn46_types::epoch::ModelLine {
         rate: RateVersion::new(2),
         requests: 3,
-        prompt: 1_000,
-        cached: 400,
-        completion: 50,
+        tokens: tokens(1_000, 400, 50),
         ..model_line(3_232_000)
     });
     vec![first, miner(2, 0, 300_000_000), miner(3, 77_000_000, 0)]
@@ -130,6 +131,7 @@ fn a_hotkey_that_registered_again_is_paid_at_its_new_uid() {
     let graph = Metagraph::new(vec![
         Payee { hotkey: hotkey(1), uid: uid(200), owner_coldkey: false },
         Payee { hotkey: hotkey(2), uid: uid(2), owner_coldkey: false },
+        Payee { hotkey: hotkey(0), uid: uid(0), owner_coldkey: true },
     ])
     .unwrap();
     let ctx = context(1, Yuma, pool_of(20_000_000_000), &graph, &rates);
@@ -146,7 +148,9 @@ fn hotkeys_of_the_owner_coldkey_and_the_burn_uid_are_never_paid() {
     let graph = Metagraph::new(vec![
         Payee { hotkey: hotkey(1), uid: uid(1), owner_coldkey: true },
         Payee { hotkey: hotkey(2), uid: uid(2), owner_coldkey: false },
-        Payee { hotkey: hotkey(3), uid: uid(3), owner_coldkey: false },
+        // The burn UID is held by the owner too (V1): one owner hotkey burns, the other is kept
+        // out because it is the owner's.
+        Payee { hotkey: hotkey(3), uid: uid(3), owner_coldkey: true },
     ])
     .unwrap();
     for mode in MODES {
@@ -171,8 +175,105 @@ fn refused(change: impl FnOnce(&mut EpochSummary), want: SummaryError) {
 }
 
 #[test]
+fn work_is_paid_in_the_next_epoch_not_a_later_one() {
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let ctx =
+        Context { pay_epoch: epoch(3), ..context(1, Yuma, pool_of(500_000_000), &graph, &rates) };
+    assert!(ctx.pay_epoch.follows(&ctx.epoch), "later, but one epoch skipped");
+    assert_eq!(build_summary(&ctx, inputs()).map(|_| ()), Err(SummaryError::PayEpoch));
+}
+
+#[test]
+fn two_top_ups_for_one_hotkey_are_refused() {
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let twice = [
+        TopUp { hotkey: hotkey(1), amount: owed(1) },
+        TopUp { hotkey: hotkey(1), amount: owed(2) },
+    ];
+    let ctx = Context { top_ups: &twice, ..context(1, Yuma, pool_of(500_000_000), &graph, &rates) };
+    assert_eq!(build_summary(&ctx, inputs()).map(|_| ()), Err(SummaryError::DuplicateTopUp));
+}
+
+#[test]
+fn more_top_ups_than_a_summary_carries_are_refused() {
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let many: Vec<TopUp> =
+        (1..=16_385u16).map(|n| TopUp { hotkey: hotkey(n), amount: owed(1) }).collect();
+    let ctx = Context { top_ups: &many, ..context(1, Yuma, pool_of(500_000_000), &graph, &rates) };
+    assert_eq!(build_summary(&ctx, inputs()).map(|_| ()), Err(SummaryError::TooManyTopUps));
+    let mut summary = built(Yuma, 500_000_000).summary;
+    summary.top_ups = many.clone();
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::TooManyTopUps));
+}
+
+#[test]
+fn a_summary_larger_than_its_canonical_limit_is_refused() {
+    // 4,095 miners (and the owner) with 64 rate versions each: inside every count limit, above
+    // 32 MiB of JSON.
+    let uids: Vec<u16> = (1..=4_095).collect();
+    let graph = metagraph(&uids);
+    let base = rate_cards()[0];
+    let rates: Vec<RateCard> = (1..=64u32)
+        .map(|v| RateCard::new(RateVersion::new(v), base.model(), *base.price(), *base.payout()))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let miners: Vec<MinerInput> = uids
+        .iter()
+        .map(|n| MinerInput {
+            models: (1..=64u32)
+                .map(|v| ModelLine { rate: RateVersion::new(v), ..model_line(0) })
+                .collect(),
+            ..miner(*n, 0, 0)
+        })
+        .collect();
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    assert_eq!(build_summary(&ctx, miners).map(|_| ()), Err(SummaryError::TooLarge));
+}
+
+#[test]
+fn the_audit_refuses_duplicate_top_ups_too() {
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let twice = [
+        TopUp { hotkey: hotkey(1), amount: owed(1) },
+        TopUp { hotkey: hotkey(1), amount: owed(2) },
+    ];
+    let ctx = Context { top_ups: &twice, ..context(1, Yuma, pool_of(500_000_000), &graph, &rates) };
+    let mut summary = built(Yuma, 500_000_000).summary;
+    summary.top_ups = twice.to_vec();
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::DuplicateTopUp));
+}
+
+#[test]
+fn a_pool_that_cannot_be_read_back_is_refused() {
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let saturated = Pool::new(PoolInputs { alpha_rao: 2_000_000_000, units_per_alpha: u64::MAX });
+    assert!(
+        Pool::try_new(PoolInputs { alpha_rao: 2_000_000_000, units_per_alpha: u64::MAX }).is_err()
+    );
+    let ctx = context(1, Yuma, saturated, &graph, &rates);
+    assert_eq!(build_summary(&ctx, Vec::new()).map(|_| ()), Err(SummaryError::Pool));
+}
+
+#[test]
+fn the_audit_checks_the_structure_before_it_serialises() {
+    // One line with far more model lines than a summary carries: above 32 MiB as JSON, so a check
+    // of the bytes would build them all before refusing; the structural check refuses first.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    let mut summary = built(Yuma, 500_000_000).summary;
+    let model = summary.miners[0].models[0];
+    summary.miners[0].models = vec![model; 400_000];
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::TooManyModelLines { line: 0 }));
+}
+
+#[test]
 fn the_audit_refuses_a_wrong_header() {
-    refused(|s| s.epoch = epoch(2), SummaryError::Epoch);
+    refused(|s| s.claim_epoch = epoch(2), SummaryError::Epoch);
+    refused(|s| s.pay_epoch = epoch(5), SummaryError::PayEpoch);
+    refused(|s| s.watermarks = Watermarks::new(0, 1).unwrap(), SummaryError::Watermarks);
+    refused(|s| s.burn_uid = uid(9), SummaryError::BurnUid);
+    refused(|s| s.top_ups.push(TopUp { hotkey: hotkey(1), amount: owed(1) }), SummaryError::TopUps);
+    refused(|s| s.miners[0].standing = Standing::Deregistered, SummaryError::Standing { line: 0 });
     refused(|s| s.mode = Null, SummaryError::Mode);
     refused(|s| s.previous[31] = 1, SummaryError::Previous);
     refused(|s| s.pool = pool_of(500_000_001), SummaryError::Pool);
@@ -216,14 +317,24 @@ fn the_audit_refuses_bad_model_lines() {
         SummaryError::TooManyModelLines { line: 1 },
     );
     refused(|s| s.miners[1].models[0].requests = 0, SummaryError::NoRequests { line: 1 });
-    refused(|s| s.miners[0].models[1].cached = 1_001, SummaryError::ImpossibleTokens { line: 0 });
+    // Impossible counts cannot be written into a model line at all (T10).
+    assert!(
+        Tokens::new(TokenCounts { prompt: 1_000, cached: 1_001, completion: 50, reasoning: 0 })
+            .is_err()
+    );
     refused(
         |s| s.miners[1].models[0].rate = RateVersion::new(3),
         SummaryError::UnknownRate { line: 1 },
     );
     // One completion token fewer no longer justifies what is owed.
-    refused(|s| s.miners[1].models[0].completion -= 1, SummaryError::OwedAboveRate { line: 1 });
-    refused(|s| s.miners[0].models[1].prompt -= 1, SummaryError::OwedAboveRate { line: 0 });
+    refused(
+        |s| retoken(&mut s.miners[1].models[0], |c| c.completion -= 1),
+        SummaryError::OwedAboveRate { line: 1 },
+    );
+    refused(
+        |s| retoken(&mut s.miners[0].models[1], |c| c.prompt -= 1),
+        SummaryError::OwedAboveRate { line: 0 },
+    );
 }
 
 #[test]
@@ -274,9 +385,9 @@ fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row
     // And the miner's balance of 1 has nowhere to have gone.
     let settled = settle_epoch(&honest.summary, &honest.standings, &credits(1, &[])).unwrap();
     let mut next = honest.summary.clone();
-    next.epoch = epoch(2);
-    let link =
-        |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, top_ups: &[], next });
+    next.claim_epoch = epoch(2);
+    next.pay_epoch = epoch(3);
+    let link = |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, next });
     assert_eq!(link(&next), Ok(()));
     next.miners.clear();
     assert_eq!(link(&next), Err(LinkError::BalanceDropped));
@@ -296,7 +407,6 @@ fn a_pool_read_from_json_cannot_carry_a_made_up_value() {
     let read: sn46_types::epoch::Pool = serde_json::from_str(json).unwrap();
     assert_eq!(read.value(), Units::new(15));
     assert_eq!(sn46_payout::row::pool_value(&read), 15);
-    assert!(sn46_payout::row::pool_is_consistent(&read));
     assert_eq!(read, pool_of(15));
     // And a pool whose value does not fit is refused outright.
     let huge = r#"{"alpha_rao":2000000000,"units_per_alpha":18446744073709551615}"#;
@@ -336,11 +446,8 @@ fn a_metagraph_must_be_one_to_one() {
 // ------------------------------------------------------------------ settling
 
 fn credits(n: u64, list: &[(u16, u64)]) -> Credited {
-    Credited {
-        epoch: epoch(n),
-        per_miner: list.iter().map(|(h, rao)| (hotkey(*h), *rao)).collect(),
-        burned_alpha_rao: 0,
-    }
+    let per_miner = list.iter().map(|(h, rao)| (hotkey(*h), AlphaRao::new(*rao))).collect();
+    Credited::new(epoch(n), per_miner, AlphaRao::ZERO).unwrap()
 }
 
 #[test]
@@ -368,7 +475,9 @@ fn settling_refuses_credits_that_do_not_belong() {
     let b = built(Null, 500_000_000);
     let settle = |credited: &Credited| settle_epoch(&b.summary, &b.standings, credited);
     assert_eq!(settle(&credits(2, &[])), Err(SettleError::Epoch));
-    assert_eq!(settle(&credits(1, &[(1, 5), (1, 5)])), Err(SettleError::DuplicateCredit));
+    // A hotkey credited twice cannot be built (T8).
+    let twice = vec![(hotkey(1), AlphaRao::new(5)), (hotkey(1), AlphaRao::new(5))];
+    assert_eq!(Credited::new(epoch(1), twice, AlphaRao::ZERO), Err(CreditedError::Duplicate));
     let flood: Vec<(u16, u64)> = (0..4_097).map(|n| (n, 1)).collect();
     assert_eq!(settle(&credits(1, &flood)), Err(SettleError::TooManyCredits));
     let short = &b.standings[..2];
@@ -404,11 +513,15 @@ fn link(balances: &[(u16, u64)], top_ups: &[(u16, u64)], next_epoch: u64) -> Res
     let settlement = settle_epoch(&first.summary, &first.standings, &credited).unwrap();
     assert_eq!(settlement.balance_of(&hotkey(2)), owed(300_000_000));
     let (graph, rates) = (metagraph(&[1, 2, 3, 4]), rate_cards());
-    let ctx = context(next_epoch, Yuma, pool_of(500_000_000), &graph, &rates);
+    let top_ups: Vec<TopUp> =
+        top_ups.iter().map(|(n, cash)| TopUp { hotkey: hotkey(*n), amount: owed(*cash) }).collect();
+    let ctx = Context {
+        top_ups: &top_ups,
+        ..context(next_epoch, Yuma, pool_of(500_000_000), &graph, &rates)
+    };
     let miners = balances.iter().map(|(n, balance)| miner(*n, *balance, 1_000)).collect();
     let next = build_summary(&ctx, miners).unwrap().summary;
-    let top_ups: Vec<_> = top_ups.iter().map(|(n, cash)| (hotkey(*n), owed(*cash))).collect();
-    audit_link(&LinkInputs { settlement: &settlement, top_ups: &top_ups, next: &next })
+    audit_link(&LinkInputs { settlement: &settlement, next: &next })
 }
 
 #[test]
@@ -443,13 +556,13 @@ fn a_next_summary_with_a_hotkey_twice_cannot_hide_a_dropped_balance() {
     let first = built(Yuma, 500_000_000);
     let settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[])).unwrap();
     let mut next = first.summary.clone();
-    next.epoch = epoch(2);
+    next.claim_epoch = epoch(2);
+    next.pay_epoch = epoch(3);
     for line in &mut next.miners {
         line.balance_before = line.claim;
     }
     next.miners.remove(2);
-    let link =
-        |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, top_ups: &[], next });
+    let link = |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, next });
     assert_eq!(link(&next), Err(LinkError::BalanceDropped));
     next.miners[1] = next.miners[0].clone();
     next.miners.push(first.summary.miners[2].clone());
@@ -458,9 +571,9 @@ fn a_next_summary_with_a_hotkey_twice_cannot_hide_a_dropped_balance() {
     // The same hole from the other side: a settlement that lists a hotkey twice.
     let mut doubled = settled.clone();
     doubled.lines.push(doubled.lines[0]);
-    let inputs = LinkInputs { settlement: &doubled, top_ups: &[], next: &first.summary };
+    let inputs = LinkInputs { settlement: &doubled, next: &first.summary };
     let mut later = first.summary.clone();
-    later.epoch = epoch(2);
+    later.claim_epoch = epoch(2);
     assert_eq!(audit_link(&LinkInputs { next: &later, ..inputs }), Err(LinkError::Settlement));
 }
 
@@ -478,7 +591,105 @@ fn a_cash_top_up_lowers_the_next_balance_by_exactly_what_was_paid() {
     let all = [(1, left_1), (2, 300_000_000), (3, left_3)];
     assert_eq!(link(&all, &[(2, 300_000_001)], 2), Err(LinkError::TopUpAboveBalance));
     assert_eq!(link(&all, &[(4, 1)], 2), Err(LinkError::TopUpAboveBalance), "no such balance");
-    assert_eq!(link(&all, &[(2, 1), (2, 1)], 2), Err(LinkError::TopUpDuplicate));
+    // Two top-ups for one hotkey never reach the link: `build_summary` refuses them
+    // (`two_top_ups_for_one_hotkey_are_refused`).
     let flood = [(1, 0), (2, 0), (3, 0), (4, 0)];
     assert_eq!(link(&all, &flood, 2), Err(LinkError::TooManyTopUps));
+}
+
+fn tokens(prompt: u64, cached: u64, completion: u64) -> Tokens {
+    Tokens::new(TokenCounts { prompt, cached, completion, reasoning: 0 }).unwrap()
+}
+
+/// Changes a model line's counts; they must stay possible.
+fn retoken(line: &mut sn46_types::epoch::ModelLine, change: impl FnOnce(&mut TokenCounts)) {
+    let mut counts = TokenCounts::from(line.tokens);
+    change(&mut counts);
+    line.tokens = Tokens::new(counts).unwrap();
+}
+
+// ------------------------------------------------------------------ overnight review, 28 Nov
+
+#[test]
+fn the_burn_uid_must_be_held_by_a_hotkey_of_the_owner_coldkey() {
+    // V1: the burn weight goes to whoever holds the burn UID. A context naming an ordinary
+    // miner's UID would pay that miner most of the pool, and the all-burn row all of it.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        for burn in [3, 9] {
+            let ctx =
+                Context { burn_uid: uid(burn), ..context(1, mode, pool_of(1), &graph, &rates) };
+            assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::BurnUidNotOwner));
+            let mut summary = built(mode, 1).summary;
+            summary.burn_uid = uid(burn);
+            assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::BurnUidNotOwner));
+            assert_eq!(burn_row(mode, uid(burn), &graph), Err(SummaryError::BurnUidNotOwner));
+        }
+        let row = burn_row(mode, uid(0), &graph).unwrap();
+        assert_eq!(row, sn46_types::epoch::WeightRow::all_burn(mode, uid(0)));
+    }
+}
+
+#[test]
+fn the_next_summary_must_cover_the_ledger_rows_right_after_the_last() {
+    // V2: a next summary whose watermarks overlap the last pays rows twice; one that leaves a
+    // gap never pays the rows in it.
+    let first = built(Yuma, 500_000_000);
+    let mut settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[])).unwrap();
+    assert_eq!(settled.watermarks, first.summary.watermarks);
+    settled.watermarks = Watermarks::new(0, 10).unwrap();
+    let mut next = first.summary.clone();
+    next.claim_epoch = epoch(2);
+    next.pay_epoch = epoch(3);
+    for line in &mut next.miners {
+        line.balance_before = settled.balance_of(&line.hotkey);
+    }
+    let link = |next: &EpochSummary| audit_link(&LinkInputs { settlement: &settled, next });
+    for (from, to, want) in [
+        (10, 10, Ok(())),
+        (10, 20, Ok(())),
+        (5, 20, Err(LinkError::Watermarks)),
+        (0, 20, Err(LinkError::Watermarks)),
+        (11, 20, Err(LinkError::Watermarks)),
+    ] {
+        next.watermarks = Watermarks::new(from, to).unwrap();
+        assert_eq!(link(&next), want, "({from}, {to}]");
+    }
+}
+
+#[test]
+fn settling_refuses_standings_that_are_not_the_summarys() {
+    // V3: the caller's standings decide who is entitled; ones that differ from the audited
+    // summary's own would settle a deregistered miner as paid, or a paid one as owed nothing.
+    let b = built(Null, 500_000_000);
+    for (line, forged) in [(0, Standing::Deregistered), (1, Standing::OwnerColdkey)] {
+        let mut standings = b.standings.clone();
+        assert_ne!(standings[line], forged);
+        standings[line] = forged;
+        assert_eq!(
+            settle_epoch(&b.summary, &standings, &credits(1, &[])),
+            Err(SettleError::Standings)
+        );
+    }
+}
+
+#[test]
+fn rate_cards_are_bounded_and_name_each_model_and_version_once() {
+    // V6: model lines look their card up by (model, version); two cards for one key would make
+    // the bound depend on which is found first.
+    let graph = metagraph(&[1, 2, 3]);
+    let mut rates = rate_cards();
+    rates.push(rates[0]);
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &rates);
+    assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::DuplicateRate));
+    let summary = built(Yuma, 500_000_000).summary;
+    assert_eq!(audit(&summary, &ctx).map(|_| ()), Err(SummaryError::DuplicateRate));
+    let many: Vec<RateCard> = (0..=sn46_payout::RATES_MAX as u32)
+        .map(|v| {
+            let card = rate_cards()[0];
+            RateCard::new(RateVersion::new(v), card.model(), *card.price(), *card.payout()).unwrap()
+        })
+        .collect();
+    let ctx = context(1, Yuma, pool_of(500_000_000), &graph, &many);
+    assert_eq!(build_summary(&ctx, inputs()), Err(SummaryError::TooManyRates));
 }

@@ -10,9 +10,9 @@
 //!   max-upscale then leaves the row as it is (`chain::max_upscale` simulates it), and the weight
 //!   step is one 65,535th of the largest entry, not of the whole pool.
 
-use sn46_types::epoch::{ConsensusMode, Pool, RowError, WeightRow};
+use sn46_types::epoch::{ConsensusMode, Pool, WeightRow};
 use sn46_types::ids::Uid;
-use sn46_types::units::{Owed, Units};
+use sn46_types::units::Owed;
 
 use crate::{PAYEES_MAX, WEIGHT_MAX};
 
@@ -65,168 +65,26 @@ pub enum BuildError {
     TooManyClaims,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum PayRowError {
-    #[error("more entries than a row can carry")]
-    TooManyEntries,
-    #[error("a UID appears twice")]
-    Duplicate,
-    #[error("the burn UID is also a payee")]
-    BurnIsPayee,
-    #[error("a Null row must sum to 65,535")]
-    Sum,
-    #[error("a Yuma row must have 65,535 as its largest entry")]
-    NotMaxUpscaled,
-}
-
-/// A row as it goes on chain, for one consensus mode. Never empty and never all-zero.
-///
-/// - Null: sums to 65,535.
-/// - Yuma: the largest entry (burn included) is 65,535, so the sum is 65,535 or more.
-///
-/// `sn46_types::epoch::WeightRow` cannot hold a Yuma row with two non-zero entries (it insists on
-/// the sum), which is why this type exists; see `to_weight_row`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PayRow {
-    mode: ConsensusMode,
-    entries: Vec<(Uid, u16)>,
-    burn: (Uid, u16),
-}
-
-impl PayRow {
-    /// Zero weights are dropped and entries sorted, as `WeightRow::new` does.
-    pub fn new(
-        mode: ConsensusMode,
-        mut entries: Vec<(Uid, u16)>,
-        burn: (Uid, u16),
-    ) -> Result<Self, PayRowError> {
-        entries.retain(|(_, weight)| *weight > 0);
-        if entries.len() > PAYEES_MAX {
-            return Err(PayRowError::TooManyEntries);
-        }
-        entries.sort_unstable_by_key(|(uid, _)| *uid);
-        if entries.windows(2).any(|pair| pair.first().map(|a| a.0) == pair.get(1).map(|b| b.0)) {
-            return Err(PayRowError::Duplicate);
-        }
-        if entries.iter().any(|(uid, _)| *uid == burn.0) {
-            return Err(PayRowError::BurnIsPayee);
-        }
-        let row = Self { mode, entries, burn };
-        match mode {
-            ConsensusMode::Null if row.sum() != u32::from(WEIGHT_MAX) => Err(PayRowError::Sum),
-            ConsensusMode::Yuma if row.largest() != WEIGHT_MAX => Err(PayRowError::NotMaxUpscaled),
-            ConsensusMode::Null | ConsensusMode::Yuma => {
-                row.debug_check();
-                Ok(row)
-            }
-        }
-    }
-
-    /// Pays nobody, burns the pool. The same row in both modes, and the dead-man row.
-    pub fn all_burn(mode: ConsensusMode, burn_uid: Uid) -> Self {
-        let row = Self { mode, entries: Vec::new(), burn: (burn_uid, WEIGHT_MAX) };
-        row.debug_check();
-        row
-    }
-
-    /// The invariants every row holds, checked where a row is made and again where it is used.
-    pub fn debug_check(&self) {
-        debug_assert!(self.entries.len() <= PAYEES_MAX, "more payees than a row can carry");
-        debug_assert!(self.entries.iter().all(|(_, weight)| *weight > 0), "no zero entries");
-        debug_assert!(self.entries.is_sorted_by(|a, b| a.0 < b.0), "sorted, no duplicates");
-        debug_assert!(
-            self.entries.iter().all(|(uid, _)| *uid != self.burn.0),
-            "burn is not a payee"
-        );
-        debug_assert!(self.sum() >= u32::from(WEIGHT_MAX), "never empty, never all-zero");
-        match self.mode {
-            ConsensusMode::Null => {
-                debug_assert_eq!(self.sum(), u32::from(WEIGHT_MAX), "a Null row sums");
-            }
-            ConsensusMode::Yuma => {
-                debug_assert_eq!(self.largest(), WEIGHT_MAX, "a Yuma row is max-upscaled");
-            }
-        }
-    }
-
-    pub const fn mode(&self) -> ConsensusMode {
-        self.mode
-    }
-    /// Sorted by UID, no zero weights, never the burn UID.
-    pub fn entries(&self) -> &[(Uid, u16)] {
-        &self.entries
-    }
-    pub const fn burn(&self) -> (Uid, u16) {
-        self.burn
-    }
-    /// All weights, burn included. At most 65,535 x 4,097, so it fits.
-    pub fn sum(&self) -> u32 {
-        let miners = self.entries.iter().fold(0u32, |sum, (_, w)| sum.saturating_add((*w).into()));
-        miners.saturating_add(u32::from(self.burn.1))
-    }
-    /// The largest weight, burn included.
-    pub fn largest(&self) -> u16 {
-        let miners = self.entries.iter().map(|(_, weight)| *weight).max().unwrap_or(0);
-        miners.max(self.burn.1)
-    }
-    /// The weight of one UID: zero when it is not in the row. The burn UID has the burn weight.
-    pub fn weight_of(&self, uid: Uid) -> u16 {
-        if uid == self.burn.0 {
-            return self.burn.1;
-        }
-        let found = self.entries.binary_search_by_key(&uid, |(entry, _)| *entry);
-        found.ok().and_then(|at| self.entries.get(at)).map_or(0, |(_, weight)| *weight)
-    }
-    /// The row as `Weights[netuid, validator]` reads once it has landed: every non-zero entry,
-    /// burn included, sorted by UID. An audit of a summary is not complete until the row it
-    /// recomputed has been compared with this read from the chain: a summary with a paid line
-    /// deleted can be consistent in itself (under Yuma the burn weight is 65,535 either way).
-    pub fn stored(&self) -> Vec<(Uid, u16)> {
-        let mut stored = self.entries.clone();
-        if self.burn.1 > 0 {
-            stored.push(self.burn);
-            stored.sort_unstable_by_key(|(uid, _)| *uid);
-        }
-        debug_assert!(stored.is_sorted_by(|a, b| a.0 < b.0), "the burn UID is not a payee");
-        debug_assert!(!stored.is_empty(), "never empty");
-        stored
-    }
-    /// The same row as the shared type, when that type can hold it: every Null row, and a Yuma
-    /// row with a single non-zero entry. Any other Yuma row is `Err(RowError::Sum)`.
-    pub fn to_weight_row(&self) -> Result<WeightRow, RowError> {
-        self.debug_check();
-        WeightRow::new(self.entries.clone(), self.burn)
-    }
-}
-
 /// A row and the claims that were kept out of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Built {
-    pub row: PayRow,
+    pub row: WeightRow,
     /// Sorted by UID, then amount.
     pub excluded: Vec<Excluded>,
 }
 
-/// The pool's worth in units, exactly: `floor(alpha_rao x units_per_alpha / 10^9)` in 128 bits.
+/// The pool's worth in units, exactly: `floor(alpha_rao x units_per_alpha / 10^9)` in 128 bits,
+/// from the `Pool`'s own two inputs.
 ///
-/// The row never uses `Pool::value`, for two reasons. It saturates at `u64::MAX`, and a row built
-/// from a saturated figure could pay past a claim. And a `Pool` that was deserialised can carry
-/// any `value` at all (`sn46-types` derives `Deserialize` for it), so the figure is recomputed
-/// from the two inputs here; `pool_is_consistent` says whether the stored one agrees.
+/// The row never uses `Pool::value`: it saturates at `u64::MAX`, and a row built from a saturated
+/// figure could pay past a claim. (A `Pool` always agrees with its inputs now: `sn46-types`
+/// rebuilds it from them when it is read.)
 pub fn pool_value(pool: &Pool) -> u128 {
     let product = u128::from(pool.alpha_rao()).saturating_mul(u128::from(pool.units_per_alpha()));
     let value = product.checked_div(RAO_PER_ALPHA).unwrap_or(0);
     debug_assert!(value <= product);
     debug_assert!(value < 1 << 99, "64 bits times 64 bits over 10^9");
     value
-}
-
-/// Whether a pool's stored value is the one its inputs give (saturated at `u64::MAX`, as
-/// `Pool::new` does). False only for a pool that did not come from `Pool::new`.
-pub fn pool_is_consistent(pool: &Pool) -> bool {
-    let saturated = u64::try_from(pool_value(pool)).unwrap_or(u64::MAX);
-    debug_assert!(u128::from(saturated) <= pool_value(pool));
-    pool.value() == Units::new(saturated)
 }
 
 /// The row for these claims and this pool. Total over its input, except for the claim count.
@@ -246,7 +104,7 @@ pub fn row_from_claims(inputs: &RowInputs<'_>) -> Result<Built, BuildError> {
     let shares = Shares::new(payable, pool_value(&inputs.pool));
     let row = match shares.sum_for(inputs.mode) {
         Some(sum) => shares.row(sum, inputs),
-        None => PayRow::all_burn(inputs.mode, inputs.burn_uid),
+        None => WeightRow::all_burn(inputs.mode, inputs.burn_uid),
     };
     let built = Built { row, excluded };
     built.debug_check(inputs);
@@ -465,7 +323,7 @@ impl Shares {
         left
     }
 
-    fn row(&self, sum: u128, inputs: &RowInputs<'_>) -> PayRow {
+    fn row(&self, sum: u128, inputs: &RowInputs<'_>) -> WeightRow {
         let (seats, burn) = self.weights(sum);
         debug_assert!(burn <= TOP, "the sum was chosen so that the burn fits");
         let entries: Vec<(Uid, u16)> = seats
@@ -473,9 +331,14 @@ impl Shares {
             .filter(|seat| seat.weight > 0)
             .map(|seat| (seat.uid, narrow(seat.weight)))
             .collect();
-        let row = PayRow { mode: inputs.mode, entries, burn: (inputs.burn_uid, narrow(burn)) };
+        let burn = (inputs.burn_uid, narrow(burn));
+        // The weights were chosen to be a row for the mode, so this always succeeds; if a bug made
+        // it fail, burning is the safe answer, never misdirecting.
+        let Ok(row) = WeightRow::for_mode(inputs.mode, entries, burn) else {
+            debug_assert!(false, "the chosen weights are a row for the mode");
+            return WeightRow::all_burn(inputs.mode, inputs.burn_uid);
+        };
         debug_assert_eq!(u128::from(row.sum()), sum, "the weights add up to the chosen sum");
-        row.debug_check();
         row
     }
 }

@@ -73,8 +73,7 @@ fn check(case: &reference::Case, pool: Pool, claims: &[Claim], shuffle: u64) {
     if case.yuma {
         assert_eq!(max_upscale(&weights), weights, "the chain's rescale changed the row");
     } else {
-        let shared = built.row.to_weight_row().expect("a Null row is a WeightRow");
-        assert_eq!(shared.entries(), built.row.entries());
+        assert_eq!(built.row.sum(), 65_535, "a Null row is stored as sent");
     }
     let paid = realised(&built.row, pool.alpha_rao());
     let claim_of: BTreeMap<u16, u64> = case.claims.iter().copied().collect();

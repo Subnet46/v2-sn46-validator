@@ -4,7 +4,7 @@
 
 use sn46_types::epoch::ModelLine;
 use sn46_types::ids::{Block, EpochId, Hotkey, Model, Netuid, Network, RateVersion, Uid};
-use sn46_types::units::{Owed, PerToken, Rate, RateCard, Units};
+use sn46_types::units::{Owed, PerToken, Rate, RateCard, TokenCounts, Tokens, Units};
 
 pub const BURN_UID: u16 = 0;
 
@@ -43,9 +43,13 @@ pub fn model_line(amount: u64) -> ModelLine {
         model: Model::DeepSeekV41Flash,
         rate: RateVersion::new(1),
         requests: 1,
-        prompt: 0,
-        cached: 0,
-        completion: amount.div_ceil(12_000),
+        tokens: Tokens::new(TokenCounts {
+            prompt: 0,
+            cached: 0,
+            completion: amount.div_ceil(12_000),
+            reasoning: 0,
+        })
+        .unwrap(),
         owed: owed(amount),
     }
 }

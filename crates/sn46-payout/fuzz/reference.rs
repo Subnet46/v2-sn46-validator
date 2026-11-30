@@ -86,6 +86,24 @@ pub fn weights_for_sum(
             if round.is_empty() {
                 break;
             }
+            // Whole rounds at once: while every uid in the round can take k more and the residue
+            // covers k rounds, k rounds serve the same uids one each, in any order. Only the
+            // last, partial round needs the order. (One round at a time took 11 s on a case with
+            // a few takers and a residue of thousands.)
+            let n = big(round.len() as u64);
+            let headroom = |uid: &u16| {
+                let by_top = big(u64::from(TOP)) - &weights[uid];
+                let by_claim = (big(payable[uid]) * sum) / pool - &weights[uid];
+                by_top.min(by_claim)
+            };
+            let k = round.iter().map(headroom).min().unwrap().min(&residue / &n);
+            if !k.is_zero() {
+                for uid in &round {
+                    *weights.get_mut(uid).unwrap() += &k;
+                }
+                residue -= k * n;
+                continue;
+            }
             round.sort_by(|a, b| {
                 lost[b].cmp(&lost[a]).then(payable[b].cmp(&payable[a])).then(a.cmp(b))
             });

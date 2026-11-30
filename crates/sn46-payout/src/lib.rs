@@ -30,18 +30,25 @@ pub const WEIGHT_MAX: u16 = u16::MAX;
 
 /// The most payees one row may carry. The chain allows at most 4,096 UIDs on a subnet; SN46 has
 /// 256 today.
-pub const PAYEES_MAX: usize = 4_096;
+pub const PAYEES_MAX: usize = sn46_types::epoch::ROW_PAYEES_MAX;
 
 /// The most lines one summary may carry. More than the payees, because a miner who has left the
 /// subnet keeps a line for as long as a balance is owed; only lines of registered hotkeys reach
 /// the row, so a long tail of stale balances never stops a row from being built. A ledger that
 /// outgrows this must settle stale balances in cash first (open question in the findings).
-pub const LINES_MAX: usize = 16_384;
+/// The parser's own bound (`EpochSummary::parse`), not a copy of it: what is built must parse.
+pub const LINES_MAX: usize = sn46_types::epoch::SUMMARY_LINES_MAX;
 
-/// The most model lines one miner may have in one epoch (models times rate versions).
-pub const MODEL_LINES_MAX: usize = 64;
+/// The most model lines one miner may have in one epoch (models times rate versions); the
+/// parser's bound.
+pub const MODEL_LINES_MAX: usize = sn46_types::epoch::SUMMARY_MODEL_LINES_MAX;
+
+/// The most rate cards one epoch may cite: every model times every rate version still owed. A
+/// bound, so the lookup table a summary is checked against stays small.
+pub const RATES_MAX: usize = 4_096;
 
 sn46_types::static_check!(PAYEES_MAX < WEIGHT_MAX as usize, "the rounding residue fits a weight");
+sn46_types::static_check!(RATES_MAX >= MODEL_LINES_MAX, "one miner's lines can each cite a card");
 sn46_types::static_check!(LINES_MAX >= PAYEES_MAX, "every registered hotkey can have a line");
 sn46_types::static_check!(
     sn46_types::epoch::WEIGHT_SUM == WEIGHT_MAX as u32,
