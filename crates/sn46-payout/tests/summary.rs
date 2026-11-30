@@ -368,7 +368,7 @@ fn the_audit_refuses_well_formed_but_wrong_arithmetic() {
 }
 
 #[test]
-fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row() {
+fn a_deleted_paid_line_can_still_audit_and_is_caught_by_the_chain_row() {
     // Fuzz finding (summary/crash-8a76904f): one miner owed 1 unit of a pool of 15. Under Yuma the
     // burn is the largest entry, 65,535, with or without the miner's 4,681. Delete the line and
     // the summary describes an epoch in which nobody served: consistent, and not what happened.
@@ -383,7 +383,7 @@ fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row
     assert_eq!(honest.row.stored(), vec![(uid(0), u16::MAX), (uid(1), 4_681)]);
     assert_eq!(audited.row.stored(), vec![(uid(0), u16::MAX)]);
     // And the miner's balance of 1 has nowhere to have gone.
-    let settled = settle_epoch(&honest.summary, &honest.standings, &credits(1, &[])).unwrap();
+    let settled = settle_epoch(&honest.summary, &honest.standings, &credits(1, &[]), None).unwrap();
     let mut next = honest.summary.clone();
     next.claim_epoch = epoch(2);
     next.pay_epoch = epoch(3);
@@ -391,12 +391,15 @@ fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row
     assert_eq!(link(&next), Ok(()));
     next.miners.clear();
     assert_eq!(link(&next), Err(LinkError::BalanceDropped));
-    // Under Null the same deletion changes the burn weight and the audit itself refuses it.
+    // Since P1 a Null row is built the same way, so the same deletion audits there too: in both
+    // modes only the read-back of the row on chain (P8) catches it.
     let ctx = context(1, Null, pool_of(15), &graph, &rates);
-    let mut forged = build_summary(&ctx, vec![miner(1, 1, 0)]).unwrap().summary;
-    assert_eq!((forged.miners[0].weight, forged.burn_weight), (4_369, 61_166));
+    let honest = build_summary(&ctx, vec![miner(1, 1, 0)]).unwrap();
+    assert_eq!((honest.summary.miners[0].weight, honest.summary.burn_weight), (4_681, u16::MAX));
+    let mut forged = honest.summary.clone();
     forged.miners.clear();
-    assert_eq!(audit(&forged, &ctx), Err(SummaryError::BurnWeight));
+    let audited = audit(&forged, &ctx).unwrap();
+    assert_ne!(audited.row.stored(), honest.row.stored());
 }
 
 #[test]
@@ -443,11 +446,85 @@ fn a_metagraph_must_be_one_to_one() {
     assert_eq!(graph.find(&hotkey(3)), None);
 }
 
+#[test]
+fn a_zero_price_burns_the_epoch_and_carries_every_claim_as_short() {
+    // P4 (kept): a price feed of 0 is an input not to trust. The row burns everything and every
+    // payable line carries its whole claim as `short`, the top-up candidate, never as dust that
+    // could be written off.
+    let no_price = Pool::new(PoolInputs { alpha_rao: 147_600_000_000, units_per_alpha: 0 });
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    for mode in MODES {
+        let ctx = context(1, mode, no_price, &graph, &rates);
+        let b = build_summary(&ctx, inputs()).unwrap();
+        assert_eq!(b.row, sn46_types::epoch::WeightRow::all_burn(mode, uid(0)));
+        assert!(b.summary.miners.iter().all(|line| line.weight == 0));
+        let settled = settle_epoch(&b.summary, &b.standings, &credits(1, &[]), None).unwrap();
+        for (line, out) in b.summary.miners.iter().zip(&settled.lines) {
+            assert_eq!(out.carried.balance_after, line.claim);
+            assert_eq!((out.carried.short, out.carried.dust), (line.claim, owed(0)));
+        }
+    }
+}
+
 // ------------------------------------------------------------------ settling
 
+/// What the chain credited for the work of claim epoch `n`: read at the end of its pay epoch,
+/// `n + 1` (C4).
 fn credits(n: u64, list: &[(u16, u64)]) -> Credited {
     let per_miner = list.iter().map(|(h, rao)| (hotkey(*h), AlphaRao::new(*rao))).collect();
-    Credited::new(epoch(n), per_miner, AlphaRao::ZERO).unwrap()
+    Credited::new(epoch(n + 1), per_miner, AlphaRao::ZERO).unwrap()
+}
+
+#[test]
+fn credit_above_one_percent_of_the_claims_raises_the_alarm() {
+    // P5. Claims total 985,232,000 units at one unit per rao. Miner 3 credited 3,000,000 over its
+    // claim: 3 permille, under the line. 20,000,000 over: 20 permille, an alarm. Alpha to a hotkey
+    // with no line counts too.
+    let b = built(Null, 500_000_000);
+    let settle = |list: &[(u16, u64)]| {
+        settle_epoch(&b.summary, &b.standings, &credits(1, list), None).unwrap()
+    };
+    let small = settle(&[(3, 80_000_000)]);
+    assert_eq!((small.claimed, small.excess), (985_232_000, 3_000_000));
+    assert_eq!(small.excess_alarm(), None);
+    let large = settle(&[(3, 97_000_000)]);
+    assert_eq!(large.excess_alarm(), Some(21), "20.3 permille, reported rounded up");
+    // Just past the line: 10,000,000 over is 10.15 permille, not "10" (Codex pass 1).
+    let just = settle(&[(3, 87_000_000)]);
+    assert_eq!(just.excess, 10_000_000);
+    assert_eq!(just.excess_alarm(), Some(11));
+    // An exact ratio is reported as it is: 19,704,640 is 20 permille, not 21 (Codex pass 2).
+    let exact = settle(&[(3, 96_704_640)]);
+    assert_eq!((exact.excess, exact.excess_alarm()), (19_704_640, Some(20)));
+    // Exactly on the line is not above it: 1% of the claims is 9,852,320.
+    let on = settle(&[(3, 86_852_320)]);
+    assert_eq!((on.excess, on.excess_alarm()), (9_852_320, None));
+    let stray = settle(&[(44, 15_000_000)]);
+    assert_eq!((stray.stray_alpha_rao, stray.excess_alarm()), (15_000_000, Some(16)));
+    assert_eq!(settle(&[]).excess_alarm(), None, "nothing credited, nothing to alarm");
+    // An excess with nothing claimed is always above the line.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let ctx = context(1, Null, pool_of(500_000_000), &graph, &rates);
+    let empty = build_summary(&ctx, vec![]).unwrap();
+    let lone =
+        settle_epoch(&empty.summary, &empty.standings, &credits(1, &[(9, 1)]), None).unwrap();
+    assert_eq!((lone.claimed, lone.excess_alarm()), (0, Some(u32::MAX)));
+}
+
+#[test]
+fn credits_settle_the_claim_epoch_they_paid_through_its_pay_epoch() {
+    // C4: work of epoch 1 is paid by the row submitted in epoch 2, at epoch 2's end. Credits read
+    // then settle epoch 1; credits labelled with the claim epoch itself, or a later one, do not.
+    let b = built(Null, 500_000_000);
+    assert_eq!((b.summary.claim_epoch, b.summary.pay_epoch), (epoch(1), epoch(2)));
+    let at = |n| Credited::new(epoch(n), vec![], AlphaRao::ZERO).unwrap();
+    assert_eq!(settle_epoch(&b.summary, &b.standings, &at(2), None).unwrap().epoch, epoch(1));
+    for wrong in [1, 3] {
+        assert_eq!(
+            settle_epoch(&b.summary, &b.standings, &at(wrong), None),
+            Err(SettleError::Epoch)
+        );
+    }
 }
 
 #[test]
@@ -456,7 +533,7 @@ fn settling_against_what_the_chain_credited() {
     // Miner 1 as the row predicts, miner 2 nothing, miner 3 more than its claim, and a stranger.
     let predicted = realised(&b.row, 500_000_000).paid_to(uid(1));
     let credited = credits(1, &[(3, 80_000_000), (1, predicted), (44, 9)]);
-    let settled = settle_epoch(&b.summary, &b.standings, &credited).unwrap();
+    let settled = settle_epoch(&b.summary, &b.standings, &credited, None).unwrap();
     let [one, two, three] = &settled.lines[..] else { panic!() };
     assert_eq!(one.carried.applied, owed(predicted));
     assert_eq!(one.carried.balance_after, owed(608_232_000 - predicted));
@@ -473,7 +550,7 @@ fn settling_against_what_the_chain_credited() {
 #[test]
 fn settling_refuses_credits_that_do_not_belong() {
     let b = built(Null, 500_000_000);
-    let settle = |credited: &Credited| settle_epoch(&b.summary, &b.standings, credited);
+    let settle = |credited: &Credited| settle_epoch(&b.summary, &b.standings, credited, None);
     assert_eq!(settle(&credits(2, &[])), Err(SettleError::Epoch));
     // A hotkey credited twice cannot be built (T8).
     let twice = vec![(hotkey(1), AlphaRao::new(5)), (hotkey(1), AlphaRao::new(5))];
@@ -481,24 +558,27 @@ fn settling_refuses_credits_that_do_not_belong() {
     let flood: Vec<(u16, u64)> = (0..4_097).map(|n| (n, 1)).collect();
     assert_eq!(settle(&credits(1, &flood)), Err(SettleError::TooManyCredits));
     let short = &b.standings[..2];
-    assert_eq!(settle_epoch(&b.summary, short, &credits(1, &[])), Err(SettleError::Standings));
+    assert_eq!(
+        settle_epoch(&b.summary, short, &credits(1, &[]), None),
+        Err(SettleError::Standings)
+    );
     // Summaries that never passed an audit.
     let mut twice = b.summary.clone();
     twice.miners[1].hotkey = hotkey(1);
     assert_eq!(
-        settle_epoch(&twice, &b.standings, &credits(1, &[])),
+        settle_epoch(&twice, &b.standings, &credits(1, &[]), None),
         Err(SettleError::DuplicateHotkey)
     );
     let mut wrong_claim = b.summary.clone();
     wrong_claim.miners[1].claim = owed(1);
     assert_eq!(
-        settle_epoch(&wrong_claim, &b.standings, &credits(1, &[])),
+        settle_epoch(&wrong_claim, &b.standings, &credits(1, &[]), None),
         Err(SettleError::Claim { line: 1 })
     );
     let mut overflowing = b.summary.clone();
     overflowing.miners[0].balance_before = owed(u64::MAX);
     assert_eq!(
-        settle_epoch(&overflowing, &b.standings, &credits(1, &[])),
+        settle_epoch(&overflowing, &b.standings, &credits(1, &[]), None),
         Err(SettleError::Carry(CarryError::BalanceOverflow))
     );
 }
@@ -510,7 +590,7 @@ fn link(balances: &[(u16, u64)], top_ups: &[(u16, u64)], next_epoch: u64) -> Res
     let first = built(Yuma, 500_000_000);
     let predicted = realised(&first.row, 500_000_000);
     let credited = credits(1, &[(1, predicted.paid_to(uid(1))), (3, predicted.paid_to(uid(3)))]);
-    let settlement = settle_epoch(&first.summary, &first.standings, &credited).unwrap();
+    let settlement = settle_epoch(&first.summary, &first.standings, &credited, None).unwrap();
     assert_eq!(settlement.balance_of(&hotkey(2)), owed(300_000_000));
     let (graph, rates) = (metagraph(&[1, 2, 3, 4]), rate_cards());
     let top_ups: Vec<TopUp> =
@@ -554,7 +634,7 @@ fn a_next_summary_with_a_hotkey_twice_cannot_hide_a_dropped_balance() {
     // Found by review: miner 1's line twice and miner 2's line gone "finds" two balances out of
     // two. Such a summary never passed `audit`; the link refuses it outright.
     let first = built(Yuma, 500_000_000);
-    let settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[])).unwrap();
+    let settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[]), None).unwrap();
     let mut next = first.summary.clone();
     next.claim_epoch = epoch(2);
     next.pay_epoch = epoch(3);
@@ -635,7 +715,8 @@ fn the_next_summary_must_cover_the_ledger_rows_right_after_the_last() {
     // V2: a next summary whose watermarks overlap the last pays rows twice; one that leaves a
     // gap never pays the rows in it.
     let first = built(Yuma, 500_000_000);
-    let mut settled = settle_epoch(&first.summary, &first.standings, &credits(1, &[])).unwrap();
+    let mut settled =
+        settle_epoch(&first.summary, &first.standings, &credits(1, &[]), None).unwrap();
     assert_eq!(settled.watermarks, first.summary.watermarks);
     settled.watermarks = Watermarks::new(0, 10).unwrap();
     let mut next = first.summary.clone();
@@ -667,7 +748,7 @@ fn settling_refuses_standings_that_are_not_the_summarys() {
         assert_ne!(standings[line], forged);
         standings[line] = forged;
         assert_eq!(
-            settle_epoch(&b.summary, &standings, &credits(1, &[])),
+            settle_epoch(&b.summary, &standings, &credits(1, &[]), None),
             Err(SettleError::Standings)
         );
     }

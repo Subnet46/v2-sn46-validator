@@ -22,7 +22,7 @@ use crate::carry::{Carried, CarryError, CarryInputs, PoolSplit, carry, entitleme
 use crate::chain::value;
 use sn46_types::epoch::WeightRow;
 
-use crate::row::{Claim, RowInputs, pool_value, row_from_claims};
+use crate::row::{BuildError, Claim, RowInputs, pool_value, row_from_claims};
 use crate::{LINES_MAX, MODEL_LINES_MAX, PAYEES_MAX, RATES_MAX};
 
 /// One registered hotkey as the chain has it when the row is built.
@@ -207,6 +207,8 @@ pub enum SummaryError {
     Weight { line: usize },
     #[error("not the burn weight the claims and the pool give")]
     BurnWeight,
+    #[error("two payable lines name one UID")]
+    DuplicateUid,
 }
 
 /// What an audit recomputed.
@@ -387,10 +389,13 @@ fn evaluate(summary: &EpochSummary, context: &Context<'_>) -> Result<Evaluated, 
 fn row_of(context: &Context<'_>, claims: &[Claim]) -> Result<WeightRow, SummaryError> {
     let inputs =
         RowInputs { mode: context.mode, pool: context.pool, burn_uid: context.burn_uid, claims };
-    // Cannot fail: payable lines are lines of distinct registered hotkeys, and a metagraph has at
-    // most `PAYEES_MAX` of those.
+    // Cannot fail: payable lines are lines of distinct registered hotkeys, each with the UID the
+    // metagraph gives it, and a metagraph has at most `PAYEES_MAX` of those.
     debug_assert!(claims.len() <= PAYEES_MAX);
-    let built = row_from_claims(&inputs).map_err(|_| SummaryError::TooManyLines)?;
+    let built = row_from_claims(&inputs).map_err(|error| match error {
+        BuildError::TooManyClaims => SummaryError::TooManyLines,
+        BuildError::DuplicateUid => SummaryError::DuplicateUid,
+    })?;
     debug_assert!(built.excluded.is_empty(), "payable lines have distinct UIDs, none the burn's");
     debug_assert!(context.metagraph.owner_holds(built.row.burn().0), "checked in the header");
     Ok(built.row)
@@ -562,12 +567,61 @@ fn check_models(index: usize, line: &MinerLine, rates: &[RateCard]) -> Result<Ow
 /// The most credits one epoch may report: one per UID.
 pub const CREDITS_MAX: usize = PAYEES_MAX;
 
+/// Credited above the claims by more than this many thousandths of them raises the alarm (P5).
+/// Our own row never pays past a claim, so beyond a few rao of the chain's rounding an excess
+/// means another validator's row is paying, or the price moved between building and valuing.
+pub const EXCESS_ALARM_PERMILLE: u32 = 10;
+
+/// Epochs in a row with nothing owed after which a balance below one weight step is written off
+/// (P2): 30 six-hour epochs, 7.5 days. A miner who earns again within them keeps the balance.
+pub const DUST_IDLE_EPOCHS: u32 = 30;
+
+/// Why a balance was written off (P2); the signer logs `DustWrittenOff` with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOffReason {
+    /// `DUST_IDLE_EPOCHS` epochs in a row with nothing owed.
+    Idle,
+    /// The hotkey holds no UID: no row can pay it any more.
+    Deregistered,
+}
+
+impl WriteOffReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Deregistered => "deregistered",
+        }
+    }
+}
+
+/// A balance below one weight step given up (P2): no row could pay it, and keeping it would keep
+/// a summary line for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteOff {
+    pub amount: Owed,
+    pub why: WriteOffReason,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledLine {
     pub hotkey: Hotkey,
     /// The alpha the chain credited, at the summary's price.
     pub credited: Units,
     pub carried: Carried,
+    /// Epochs in a row, this one included, in which the hotkey was owed nothing.
+    pub idle_epochs: u32,
+    /// The whole balance after the epoch, when it was written off (P2).
+    pub written_off: Option<WriteOff>,
+}
+
+impl SettledLine {
+    /// What the next epoch starts from: the balance after the epoch, less any write-off.
+    pub fn carried_forward(&self) -> Owed {
+        let written = self.written_off.map_or(Owed::ZERO, |off| off.amount);
+        let forward = self.carried.balance_after.checked_sub(written);
+        debug_assert!(forward.is_some(), "a write-off is never more than the balance");
+        forward.unwrap_or(Owed::ZERO)
+    }
 }
 
 /// Every line of one summary settled against what the chain credited.
@@ -581,11 +635,18 @@ pub struct Settlement {
     /// Alpha credited to hotkeys the summary has no line for. Not ours to account for, but worth
     /// an alarm: another validator's row is paying.
     pub stray_alpha_rao: u64,
+    /// The payable claims of the epoch, summed.
+    pub claimed: u128,
+    /// Credited on top of the claims: every line's excess plus the stray alpha, both valued at
+    /// the summary's price.
+    pub excess: u128,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SettleError {
-    #[error("the credits are for another epoch")]
+    /// Credits are labelled by the epoch whose end paid them, which for this summary is its pay
+    /// epoch, the one after the work (C4).
+    #[error("the credits were not paid at the end of this summary's pay epoch")]
     Epoch,
     #[error("not the standings the summary's lines carry")]
     Standings,
@@ -595,15 +656,45 @@ pub enum SettleError {
     DuplicateHotkey,
     #[error("line {line}: claim is not balance plus owed: the summary was never audited")]
     Claim { line: usize },
+    #[error("the previous settlement is not for an earlier epoch")]
+    Previous,
     #[error(transparent)]
     Carry(#[from] CarryError),
 }
 
 impl Settlement {
-    /// The balance a hotkey leaves this epoch with: zero when it has no line.
+    /// The excess in thousandths of what was claimed, rounded up (saturating), when it is above
+    /// `EXCESS_ALARM_PERMILLE` (P5); the signer logs `ExcessCredit` with it. The comparison is
+    /// exact: 10.15 permille is above the line though it truncates to 10 (Codex pass 1). An excess
+    /// with nothing claimed is always above the line.
+    pub fn excess_alarm(&self) -> Option<u32> {
+        if self.excess == 0 {
+            return None;
+        }
+        let line = self.claimed.saturating_mul(u128::from(EXCESS_ALARM_PERMILLE));
+        if self.excess.saturating_mul(1_000) <= line {
+            return None;
+        }
+        // Ceiling division: an exact ratio is reported as it is (Codex pass 2: floor + 1 said 21
+        // for exactly 20); zero claimed has no ratio and reports the most.
+        let scaled = self.excess.saturating_mul(1_000);
+        let permille = (self.claimed > 0)
+            .then(|| scaled.div_ceil(self.claimed))
+            .map_or(u32::MAX, |p| u32::try_from(p).unwrap_or(u32::MAX));
+        debug_assert!(permille > EXCESS_ALARM_PERMILLE, "rounded up past the line");
+        debug_assert!(self.claimed > 0 || permille == u32::MAX, "nothing claimed: always above");
+        Some(permille)
+    }
+    /// The balance a hotkey leaves this epoch with, after any write-off: zero when it has no
+    /// line.
     pub fn balance_of(&self, hotkey: &Hotkey) -> Owed {
         let line = self.lines.iter().find(|line| line.hotkey == *hotkey);
-        line.map_or(Owed::ZERO, |line| line.carried.balance_after)
+        line.map_or(Owed::ZERO, SettledLine::carried_forward)
+    }
+    /// The idle count a hotkey leaves this epoch with: zero when it has no line.
+    fn idle_of(&self, hotkey: &Hotkey) -> u32 {
+        let line = self.lines.iter().find(|line| line.hotkey == *hotkey);
+        line.map_or(0, |line| line.idle_epochs)
     }
     pub fn debug_check(&self, summary: &EpochSummary) {
         debug_assert_eq!(self.epoch, summary.claim_epoch);
@@ -613,19 +704,25 @@ impl Settlement {
             debug_assert_eq!(settled.hotkey, line.hotkey);
             debug_assert_eq!(settled.carried.claim, line.claim);
             settled.carried.debug_check();
+            debug_assert!(settled.written_off.is_none_or(|off| off.amount
+                == settled.carried.balance_after
+                && off.amount > Owed::ZERO));
         }
     }
 }
 
 /// Settles an audited summary against the chain's credits. `standings` are the ones `audit` (or
 /// `build_summary`) returned for this summary, and must be the ones its lines carry: who is
-/// entitled is never the caller's to change (overnight review V3).
+/// entitled is never the caller's to change (overnight review V3). The credits are those read at
+/// the end of the summary's pay epoch, and settle its claim epoch (C4): work of epoch N is paid by
+/// the row submitted in N+1, at N+1's end.
 pub fn settle_epoch(
     summary: &EpochSummary,
     standings: &[Standing],
     credited: &Credited,
+    previous: Option<&Settlement>,
 ) -> Result<Settlement, SettleError> {
-    if credited.epoch() != summary.claim_epoch {
+    if credited.epoch() != summary.pay_epoch {
         return Err(SettleError::Epoch);
     }
     if standings.len() != summary.miners.len()
@@ -636,43 +733,123 @@ pub fn settle_epoch(
     if has_duplicate_hotkeys(summary) {
         return Err(SettleError::DuplicateHotkey);
     }
+    // The idle counts come from the settlement before this one (P2).
+    if previous.is_some_and(|earlier| !summary.claim_epoch.follows(&earlier.epoch)) {
+        return Err(SettleError::Previous);
+    }
     let credits = sorted_credits(credited)?;
-    let payable = summary.miners.iter().zip(standings).filter(|(_, s)| **s == Standing::Payable);
-    let total_claims = payable
-        .fold(0u128, |sum, (line, _)| sum.saturating_add(u128::from(line.claim.units().get())));
-    let split = PoolSplit { total_claims, pool: pool_value(&summary.pool) };
+    let terms = LineTerms::of(summary, standings);
     let mut lines = Vec::with_capacity(summary.miners.len());
     let mut matched = 0u64;
-    for (line, standing) in summary.miners.iter().zip(standings) {
+    for (index, (line, standing)) in summary.miners.iter().zip(standings).enumerate() {
         let found = credits.binary_search_by_key(&line.hotkey, |(hotkey, _)| *hotkey);
         let alpha_rao = found.ok().and_then(|at| credits.get(at)).map_or(0, |(_, rao)| *rao);
         matched = matched.saturating_add(alpha_rao);
-        let credit = value(alpha_rao, summary.pool.units_per_alpha());
-        let entitled = match standing {
-            Standing::Payable => entitlement(line.claim, split),
-            Standing::Deregistered | Standing::OwnerColdkey | Standing::BurnUid => Owed::ZERO,
-        };
-        let inputs = CarryInputs {
-            balance_before: line.balance_before,
-            owed: line.owed,
-            credited: credit,
-            entitled,
-        };
-        let carried = carry(inputs)?;
-        if carried.claim != line.claim {
-            return Err(SettleError::Claim { line: lines.len() });
-        }
-        lines.push(SettledLine { hotkey: line.hotkey, credited: credit, carried });
+        let idle_before = previous.map_or(0, |earlier| earlier.idle_of(&line.hotkey));
+        lines.push(settle_line(index, line, *standing, (alpha_rao, idle_before), &terms)?);
     }
     let all = credits.iter().fold(0u64, |sum, (_, rao)| sum.saturating_add(*rao));
+    let stray_alpha_rao = all.saturating_sub(matched);
+    let stray = u128::from(value(stray_alpha_rao, summary.pool.units_per_alpha()).get());
+    let excess = lines
+        .iter()
+        .fold(stray, |sum, line| sum.saturating_add(u128::from(line.carried.excess.get())));
+    debug_assert_eq!(lines.len(), summary.miners.len(), "one settled line per summary line");
+    debug_assert!(excess >= stray, "the stray credit is part of the excess");
     let settlement = Settlement {
         epoch: summary.claim_epoch,
         watermarks: summary.watermarks,
         lines,
-        stray_alpha_rao: all.saturating_sub(matched),
+        stray_alpha_rao,
+        claimed: terms.split.total_claims,
+        excess,
     };
     settlement.debug_check(summary);
     Ok(settlement)
+}
+
+/// What settling one line needs besides the line, by name.
+struct LineTerms {
+    split: PoolSplit,
+    units_per_alpha: u64,
+    /// The row's sum: one weight pays `pool / row_sum`.
+    row_sum: u128,
+}
+
+impl LineTerms {
+    fn of(summary: &EpochSummary, standings: &[Standing]) -> Self {
+        let payable =
+            summary.miners.iter().zip(standings).filter(|(_, s)| **s == Standing::Payable);
+        let total_claims = payable
+            .fold(0u128, |sum, (line, _)| sum.saturating_add(u128::from(line.claim.units().get())));
+        let row_sum = summary.miners.iter().fold(u128::from(summary.burn_weight), |sum, line| {
+            sum.saturating_add(line.weight.into())
+        });
+        debug_assert!(row_sum > 0, "an audited summary's row is never empty");
+        Self {
+            split: PoolSplit { total_claims, pool: pool_value(&summary.pool) },
+            units_per_alpha: summary.pool.units_per_alpha(),
+            row_sum,
+        }
+    }
+}
+
+/// One line against its credit (in rao) and the hotkey's idle count before this epoch.
+fn settle_line(
+    index: usize,
+    line: &MinerLine,
+    standing: Standing,
+    (alpha_rao, idle_before): (u64, u32),
+    terms: &LineTerms,
+) -> Result<SettledLine, SettleError> {
+    let credit = value(alpha_rao, terms.units_per_alpha);
+    let entitled = match standing {
+        Standing::Payable => entitlement(line.claim, terms.split),
+        Standing::Deregistered | Standing::OwnerColdkey | Standing::BurnUid => Owed::ZERO,
+    };
+    let inputs = CarryInputs {
+        balance_before: line.balance_before,
+        owed: line.owed,
+        credited: credit,
+        entitled,
+    };
+    let carried = carry(inputs)?;
+    if carried.claim != line.claim {
+        return Err(SettleError::Claim { line: index });
+    }
+    let idle_epochs = if line.owed == Owed::ZERO { idle_before.saturating_add(1) } else { 0 };
+    debug_assert!(idle_epochs == 0 || idle_epochs > idle_before || idle_before == u32::MAX);
+    let written_off = write_off(carried.balance_after, standing, idle_epochs, terms);
+    debug_assert!(written_off.is_none_or(|off| off.amount == carried.balance_after));
+    Ok(SettledLine { hotkey: line.hotkey, credited: credit, carried, idle_epochs, written_off })
+}
+
+/// P2: a balance below one weight step (even one weight of this row would pay past it, so no row
+/// of this size can pay it) is written off whole once the hotkey is deregistered or has been
+/// idle `DUST_IDLE_EPOCHS` epochs. A pool worth nothing has no step: nothing is written off.
+fn write_off(
+    balance: Owed,
+    standing: Standing,
+    idle_epochs: u32,
+    terms: &LineTerms,
+) -> Option<WriteOff> {
+    if balance == Owed::ZERO {
+        return None;
+    }
+    let units = u128::from(balance.units().get());
+    if units.saturating_mul(terms.row_sum) >= terms.split.pool {
+        return None;
+    }
+    let why = if standing == Standing::Deregistered {
+        WriteOffReason::Deregistered
+    } else if idle_epochs >= DUST_IDLE_EPOCHS {
+        WriteOffReason::Idle
+    } else {
+        return None;
+    };
+    debug_assert!(units.saturating_mul(terms.row_sum) < terms.split.pool, "below one step");
+    debug_assert!(balance > Owed::ZERO);
+    Some(WriteOff { amount: balance, why })
 }
 
 /// The credits sorted by hotkey, refused if a hotkey appears twice.
@@ -765,7 +942,7 @@ fn has_duplicate_hotkeys(summary: &EpochSummary) -> bool {
     !hotkeys.is_sorted_by(|a, b| a < b)
 }
 
-/// Each hotkey's settled balance less its top-up, sorted by hotkey.
+/// Each hotkey's settled balance, less any write-off and its top-up, sorted by hotkey.
 fn expected_balances(
     settlement: &Settlement,
     top_ups: &[(Hotkey, Owed)],
@@ -779,7 +956,7 @@ fn expected_balances(
         return Err(LinkError::TopUpDuplicate);
     }
     let mut expected: Vec<(Hotkey, Owed)> =
-        settlement.lines.iter().map(|line| (line.hotkey, line.carried.balance_after)).collect();
+        settlement.lines.iter().map(|line| (line.hotkey, line.carried_forward())).collect();
     expected.sort_unstable_by_key(|(hotkey, _)| *hotkey);
     if !expected.is_sorted_by(|a, b| a.0 < b.0) {
         return Err(LinkError::Settlement);
