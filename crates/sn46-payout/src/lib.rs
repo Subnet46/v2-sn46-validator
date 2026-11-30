@@ -17,11 +17,12 @@
 //! - **A balance never goes negative.** What the chain credits above a claim is the miner's to keep
 //!   and is reported, not carried as a debt (decision: refunds are on us, no clawback).
 //!
-//! Reading order: [`row`], [`chain`], [`carry`], [`summary`].
+//! Reading order: [`row`], [`chain`], [`carry`], [`summary`], [`submit`].
 
 pub mod carry;
 pub mod chain;
 pub mod row;
+pub mod submit;
 pub mod summary;
 pub mod wide;
 
