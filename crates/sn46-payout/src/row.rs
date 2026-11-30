@@ -49,9 +49,6 @@ pub struct RowInputs<'a> {
 pub enum Exclusion {
     /// The chain burns whatever the burn UID earns, so paying it would pay nobody.
     BurnUid,
-    /// Two claims name one UID. One of them is for a hotkey that no longer holds it, and nothing
-    /// here can tell which, so neither is paid.
-    DuplicateUid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +62,10 @@ pub enum BuildError {
     /// The caller must submit the all-burn row instead: never nothing.
     #[error("more claims than a row can carry")]
     TooManyClaims,
+    /// Two claims name one UID (other than the burn UID). The caller built its claims wrong: one
+    /// UID has one hotkey on chain, so nothing here may guess which claim is right (P9).
+    #[error("two claims name one UID")]
+    DuplicateUid,
 }
 
 /// A row and the claims that were kept out of it.
@@ -101,7 +102,7 @@ pub fn row_from_claims(inputs: &RowInputs<'_>) -> Result<Built, BuildError> {
     if inputs.claims.len() > PAYEES_MAX {
         return Err(BuildError::TooManyClaims);
     }
-    let (payable, excluded) = partition(inputs);
+    let (payable, excluded) = partition(inputs)?;
     debug_assert!(payable.len().saturating_add(excluded.len()) <= inputs.claims.len());
     let shares = Shares::new(payable, pool_value(&inputs.pool));
     let row = match shares.sum() {
@@ -114,9 +115,12 @@ pub fn row_from_claims(inputs: &RowInputs<'_>) -> Result<Built, BuildError> {
     Ok(built)
 }
 
-/// Splits the claims into those a row may pay (non-zero, sorted by UID, one per UID, never the
-/// burn UID) and those it may not.
-fn partition(inputs: &RowInputs<'_>) -> (Vec<(Uid, u64)>, Vec<Excluded>) {
+/// The claims a row may pay, as (UID, amount), and those kept out of it.
+type Partition = (Vec<(Uid, u64)>, Vec<Excluded>);
+
+/// Splits the claims into those a row may pay (non-zero, sorted by UID, never the burn UID) and
+/// those it may not; refused when two claims name one UID other than the burn UID.
+fn partition(inputs: &RowInputs<'_>) -> Result<Partition, BuildError> {
     let mut sorted: Vec<Claim> = inputs.claims.to_vec();
     sorted.sort_unstable_by_key(|claim| (claim.uid, claim.amount));
     let mut payable = Vec::with_capacity(sorted.len());
@@ -130,14 +134,14 @@ fn partition(inputs: &RowInputs<'_>) -> (Vec<(Uid, u64)>, Vec<Excluded>) {
         if claim.uid == inputs.burn_uid {
             excluded.push(Excluded { claim: *claim, reason: Exclusion::BurnUid });
         } else if twin {
-            excluded.push(Excluded { claim: *claim, reason: Exclusion::DuplicateUid });
+            return Err(BuildError::DuplicateUid);
         } else if claim.amount.units().get() > 0 {
             payable.push((claim.uid, claim.amount.units().get()));
         }
     }
     debug_assert!(payable.is_sorted_by(|a, b| a.0 < b.0), "one claim per UID, sorted");
     debug_assert!(payable.iter().all(|(uid, amount)| *uid != inputs.burn_uid && *amount > 0));
-    (payable, excluded)
+    Ok((payable, excluded))
 }
 
 /// One payee while its weight is worked out.
