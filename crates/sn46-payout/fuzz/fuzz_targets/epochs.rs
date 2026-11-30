@@ -231,6 +231,16 @@ fn run_epoch(
         .filter(|(_, s)| **s == Standing::Payable)
         .map(|(line, _)| u128::from(line.claim.units().get()))
         .sum();
+    // P5: the excess is every line's excess plus the stray alpha valued at the price, and the
+    // alarm is raised exactly when it is above 1% of the payable claims.
+    assert_eq!(settlement.claimed, payable_total);
+    let stray =
+        u128::from(sn46_payout::chain::value(settlement.stray_alpha_rao, units_per_alpha).get());
+    let excess: u128 =
+        settlement.lines.iter().map(|l| u128::from(l.carried.excess.get())).sum::<u128>() + stray;
+    assert_eq!(settlement.excess, excess);
+    let above = excess > 0 && excess * 1_000 > payable_total * 10;
+    assert_eq!(settlement.excess_alarm().is_some(), above);
     // One weight step in units, rounded up, plus what valuing rao in units can lose.
     let step =
         pool_units / u128::from(built.row.sum()) + u128::from(units_per_alpha / 1_000_000_000) + 3;

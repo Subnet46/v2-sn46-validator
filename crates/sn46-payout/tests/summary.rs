@@ -476,6 +476,40 @@ fn credits(n: u64, list: &[(u16, u64)]) -> Credited {
 }
 
 #[test]
+fn credit_above_one_percent_of_the_claims_raises_the_alarm() {
+    // P5. Claims total 985,232,000 units at one unit per rao. Miner 3 credited 3,000,000 over its
+    // claim: 3 permille, under the line. 20,000,000 over: 20 permille, an alarm. Alpha to a hotkey
+    // with no line counts too.
+    let b = built(Null, 500_000_000);
+    let settle =
+        |list: &[(u16, u64)]| settle_epoch(&b.summary, &b.standings, &credits(1, list)).unwrap();
+    let small = settle(&[(3, 80_000_000)]);
+    assert_eq!((small.claimed, small.excess), (985_232_000, 3_000_000));
+    assert_eq!(small.excess_alarm(), None);
+    let large = settle(&[(3, 97_000_000)]);
+    assert_eq!(large.excess_alarm(), Some(21), "20.3 permille, reported rounded up");
+    // Just past the line: 10,000,000 over is 10.15 permille, not "10" (Codex pass 1).
+    let just = settle(&[(3, 87_000_000)]);
+    assert_eq!(just.excess, 10_000_000);
+    assert_eq!(just.excess_alarm(), Some(11));
+    // An exact ratio is reported as it is: 19,704,640 is 20 permille, not 21 (Codex pass 2).
+    let exact = settle(&[(3, 96_704_640)]);
+    assert_eq!((exact.excess, exact.excess_alarm()), (19_704_640, Some(20)));
+    // Exactly on the line is not above it: 1% of the claims is 9,852,320.
+    let on = settle(&[(3, 86_852_320)]);
+    assert_eq!((on.excess, on.excess_alarm()), (9_852_320, None));
+    let stray = settle(&[(44, 15_000_000)]);
+    assert_eq!((stray.stray_alpha_rao, stray.excess_alarm()), (15_000_000, Some(16)));
+    assert_eq!(settle(&[]).excess_alarm(), None, "nothing credited, nothing to alarm");
+    // An excess with nothing claimed is always above the line.
+    let (graph, rates) = (metagraph(&[1, 2, 3]), rate_cards());
+    let ctx = context(1, Null, pool_of(500_000_000), &graph, &rates);
+    let empty = build_summary(&ctx, vec![]).unwrap();
+    let lone = settle_epoch(&empty.summary, &empty.standings, &credits(1, &[(9, 1)])).unwrap();
+    assert_eq!((lone.claimed, lone.excess_alarm()), (0, Some(u32::MAX)));
+}
+
+#[test]
 fn credits_settle_the_claim_epoch_they_paid_through_its_pay_epoch() {
     // C4: work of epoch 1 is paid by the row submitted in epoch 2, at epoch 2's end. Credits read
     // then settle epoch 1; credits labelled with the claim epoch itself, or a later one, do not.
