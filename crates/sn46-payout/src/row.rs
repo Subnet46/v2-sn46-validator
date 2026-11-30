@@ -2,13 +2,15 @@
 //!
 //! One formula serves both consensus modes and both regimes (pool covers the claims, pool is
 //! short). With `D = max(total claims, pool)` a claim `c` has the exact share `c / D` of the pool
-//! and the burn has the rest. A row summing to `S` gives a miner `floor(c x S / D)`; the two modes
-//! differ only in `S`:
+//! and the burn has the rest. A row summing to `S` gives a miner `floor(c x S / D)`, and `S` is
+//! chosen so that the largest entry, miner or burn, is exactly 65,535 (decision P1, both modes):
 //!
-//! - Null: `S = 65,535`. The row is stored raw and is a `sn46_types::epoch::WeightRow`.
-//! - Yuma: `S` is chosen so that the largest entry, miner or burn, is exactly 65,535. The chain's
-//!   max-upscale then leaves the row as it is (`chain::max_upscale` simulates it), and the weight
-//!   step is one 65,535th of the largest entry, not of the whole pool.
+//! - Yuma: the chain's max-upscale then leaves the row as it is (`chain::max_upscale` simulates
+//!   it).
+//! - Null: the row is stored as sent and paid `pool x w / S`; a sum above 65,535 makes the step
+//!   finer whenever miners, not the burn, dominate the row.
+//!
+//! The weight step is one 65,535th of the largest entry, not of the whole pool.
 
 use sn46_types::epoch::{ConsensusMode, Pool, WeightRow};
 use sn46_types::ids::Uid;
@@ -102,11 +104,12 @@ pub fn row_from_claims(inputs: &RowInputs<'_>) -> Result<Built, BuildError> {
     let (payable, excluded) = partition(inputs);
     debug_assert!(payable.len().saturating_add(excluded.len()) <= inputs.claims.len());
     let shares = Shares::new(payable, pool_value(&inputs.pool));
-    let row = match shares.sum_for(inputs.mode) {
+    let row = match shares.sum() {
         Some(sum) => shares.row(sum, inputs),
         None => WeightRow::all_burn(inputs.mode, inputs.burn_uid),
     };
     let built = Built { row, excluded };
+    debug_assert_eq!(built.row.largest(), WEIGHT_MAX, "one shape for both modes (P1)");
     built.debug_check(inputs);
     Ok(built)
 }
@@ -186,8 +189,9 @@ impl Shares {
         (weight, remainder)
     }
 
-    /// The row sum for a mode, or `None` when the row is all burn whatever the sum.
-    fn sum_for(&self, mode: ConsensusMode) -> Option<u128> {
+    /// The row sum, the same in both modes (P1), or `None` when the row is all burn whatever
+    /// the sum.
+    fn sum(&self) -> Option<u128> {
         if self.pool == 0 {
             // A pool worth nothing is no alpha or no price. Either way no claim can be reduced
             // by paying it, so nobody is paid: this is the row for inputs that cannot be trusted.
@@ -198,14 +202,11 @@ impl Shares {
         }
         debug_assert!(self.denominator >= self.pool);
         debug_assert!(self.denominator >= self.total);
-        match mode {
-            ConsensusMode::Null => Some(TOP),
-            ConsensusMode::Yuma => Some(self.yuma_sum()),
-        }
+        Some(self.max_sum())
     }
 
     /// The sum at which the largest entry of the row is exactly 65,535.
-    fn yuma_sum(&self) -> u128 {
+    fn max_sum(&self) -> u128 {
         let largest = self.claims.iter().map(|(_, amount)| *amount).max().unwrap_or(0);
         debug_assert!(largest > 0, "total above zero");
         // The smallest sum at which the largest claim gets the top weight.

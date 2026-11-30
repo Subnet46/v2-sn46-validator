@@ -368,7 +368,7 @@ fn the_audit_refuses_well_formed_but_wrong_arithmetic() {
 }
 
 #[test]
-fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row() {
+fn a_deleted_paid_line_can_still_audit_and_is_caught_by_the_chain_row() {
     // Fuzz finding (summary/crash-8a76904f): one miner owed 1 unit of a pool of 15. Under Yuma the
     // burn is the largest entry, 65,535, with or without the miner's 4,681. Delete the line and
     // the summary describes an epoch in which nobody served: consistent, and not what happened.
@@ -391,12 +391,15 @@ fn a_deleted_paid_line_can_still_audit_under_yuma_and_is_caught_by_the_chain_row
     assert_eq!(link(&next), Ok(()));
     next.miners.clear();
     assert_eq!(link(&next), Err(LinkError::BalanceDropped));
-    // Under Null the same deletion changes the burn weight and the audit itself refuses it.
+    // Since P1 a Null row is built the same way, so the same deletion audits there too: in both
+    // modes only the read-back of the row on chain (P8) catches it.
     let ctx = context(1, Null, pool_of(15), &graph, &rates);
-    let mut forged = build_summary(&ctx, vec![miner(1, 1, 0)]).unwrap().summary;
-    assert_eq!((forged.miners[0].weight, forged.burn_weight), (4_369, 61_166));
+    let honest = build_summary(&ctx, vec![miner(1, 1, 0)]).unwrap();
+    assert_eq!((honest.summary.miners[0].weight, honest.summary.burn_weight), (4_681, u16::MAX));
+    let mut forged = honest.summary.clone();
     forged.miners.clear();
-    assert_eq!(audit(&forged, &ctx), Err(SummaryError::BurnWeight));
+    let audited = audit(&forged, &ctx).unwrap();
+    assert_ne!(audited.row.stored(), honest.row.stored());
 }
 
 #[test]
