@@ -91,7 +91,9 @@ impl World {
         let predicted = realised(&built.row, pool.alpha_rao());
         let per_miner: Vec<(Hotkey, AlphaRao)> =
             numbers.iter().map(|n| (hotkey(*n), AlphaRao::new(credit(*n, &predicted)))).collect();
-        let credited = Credited::new(epoch(self.epoch_no), per_miner, AlphaRao::ZERO).unwrap();
+        // Read at the end of the pay epoch, the one after the work (C4).
+        let paid_at = epoch(self.epoch_no + 1);
+        let credited = Credited::new(paid_at, per_miner, AlphaRao::ZERO).unwrap();
         let settlement = settle_epoch(&built.summary, &built.standings, &credited).unwrap();
         let mut paid = BTreeMap::new();
         for (line, settled) in built.summary.miners.iter().zip(&settlement.lines) {
