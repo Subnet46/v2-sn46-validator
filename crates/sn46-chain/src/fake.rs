@@ -534,6 +534,15 @@ impl ChainClient for FakeClient {
         })
     }
 
+    async fn last_update(&self, netuid: Netuid, uid: Uid) -> Result<Block, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            Ok(Block::new(s.last_update.get(&uid).copied().unwrap_or(0)))
+        })
+    }
+
     async fn revealed_row_at(
         &self,
         netuid: Netuid,

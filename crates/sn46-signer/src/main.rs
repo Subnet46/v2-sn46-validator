@@ -1,6 +1,9 @@
 //! `sn46-signer <deployment file> --role primary [--force-fail] [--corrupt-readback]`
+//! `sn46-signer <deployment file> --role watchdog`
 //!
-//! The primary closes, audits, submits and settles every epoch (`primary` module). The fault
+//! The primary closes, audits, submits and settles every epoch (`primary` module). The watchdog
+//! (on a second machine, with a copy of the hotkey) writes the burn row when the primary is
+//! silent near the end of an epoch (`watchdog` module); it reads no database. The fault
 //! flags exist only in dev builds (X11). Mode A or B follows the chain: commit-reveal on means
 //! mode A. The process ticks every two seconds and logs a chain outage instead of stopping.
 
@@ -24,8 +27,10 @@ use sn46_types::ids::{Hotkey, UnixMillis};
 use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
 
-const USAGE: &str =
-    "usage: sn46-signer <deployment file> --role primary [--force-fail] [--corrupt-readback] (dev)";
+const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog \
+    [--force-fail] [--corrupt-readback] (dev)";
+/// Between two looks of the watchdog.
+const WATCH: Duration = Duration::from_secs(6);
 /// Between two ticks.
 const TICK: Duration = Duration::from_secs(2);
 
@@ -77,6 +82,7 @@ async fn main() -> ExitCode {
     };
     let done = match role.as_str() {
         "primary" => run_primary(file, &args, log.clone()).await,
+        "watchdog" => run_watchdog(file, log.clone()).await,
         _ => Err(USAGE.to_owned()),
     };
     drop(log);
@@ -123,5 +129,39 @@ async fn run_primary(
             log.log(now(), &EpochEvent::ChainUnavailable { detail });
         }
         tokio::time::sleep(TICK).await;
+    }
+}
+
+async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), String> {
+    use sn46_signer::watchdog::{Watch, watch};
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let deploy = Deployment::parse(&text).map_err(|e| e.to_string())?;
+    let config = deploy.epoch_config().map_err(|e| e.to_string())?;
+    let pair = hotkey_pair(&deploy)?;
+    let ours = Hotkey::from_public_key(pair.public_key().0);
+    let chain =
+        LiveChain::connect(&deploy.chain_url, pair).await.map_err(|e| format!("chain: {e}"))?;
+    loop {
+        match watch(&chain, config.netuid, config.burn_uid, &ours).await {
+            Ok(Watch::Quiet { head, primary_seen_blocks_ago }) => {
+                let ago = u32::try_from(primary_seen_blocks_ago).unwrap_or(u32::MAX);
+                let beat =
+                    EpochEvent::SecondSubmitterHeartbeat { head, primary_seen_blocks_ago: ago };
+                log.log(now(), &beat);
+            }
+            Ok(Watch::Burned { head }) => {
+                let block = sn46_types::ids::Block::new(head.get());
+                if let Some(epoch) =
+                    sn46_types::ids::EpochId::new(config.network, config.netuid, block, block)
+                {
+                    log.log(now(), &EpochEvent::DeadManRow { epoch, why: "primary silent" });
+                }
+            }
+            Err(e) => {
+                let detail = sn46_log::Detail::from_untrusted(&e.to_string());
+                log.log(now(), &EpochEvent::ChainUnavailable { detail });
+            }
+        }
+        tokio::time::sleep(WATCH).await;
     }
 }

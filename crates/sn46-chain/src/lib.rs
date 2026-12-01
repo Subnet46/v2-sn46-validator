@@ -260,6 +260,13 @@ pub trait ChainClient: Send + Sync {
         hotkey: &Hotkey,
         block: Block,
     ) -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// `LastUpdate[netuid][uid]`: the block of `uid`'s last row, plain or committed. The
+    /// watchdog reads it to see whether the primary wrote anything this epoch.
+    fn last_update(
+        &self,
+        netuid: Netuid,
+        uid: Uid,
+    ) -> impl Future<Output = Result<Block, ClientError>> + Send;
     /// When the block opened a commit of this client's hotkey (`TimelockedWeightsRevealed`), the
     /// row stored for it at the end of that block; `None` when it opened none.
     fn revealed_row_at(
