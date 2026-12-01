@@ -31,6 +31,14 @@ const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdo
     [--force-fail] [--corrupt-readback] (dev)";
 /// Between two looks of the watchdog.
 const WATCH: Duration = Duration::from_secs(6);
+/// Chain outages in a row after which the node connection is made anew.
+const RECONNECT_AFTER: u32 = 5;
+
+/// Whether a tick failed for the chain connection.
+fn is_outage(e: &sn46_signer::SignerError) -> bool {
+    matches!(e, sn46_signer::SignerError::Chain(sn46_chain::ClientError::Unavailable))
+}
+
 /// Between two ticks.
 const TICK: Duration = Duration::from_secs(2);
 
@@ -122,10 +130,21 @@ async fn run_primary(
         config: PathBuf::from(deploy.audit_config.as_deref().ok_or("audit_config is not set")?),
     };
     let mut primary = Primary::new(signer, auditor, faults, log.clone());
+    let mut outages = 0u32;
     loop {
         if let Err(e) = primary.tick().await {
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             log.log(now(), &EpochEvent::ChainUnavailable { detail });
+            outages = if is_outage(&e) { outages.saturating_add(1) } else { 0 };
+        } else {
+            outages = 0;
+        }
+        // The client does not reconnect by itself: a dropped node connection is made anew.
+        if outages >= RECONNECT_AFTER
+            && let Ok(chain) = connect_chain(&deploy, hotkey_pair(&deploy)?, &log).await
+        {
+            primary.signer.chain = chain;
+            outages = 0;
         }
         tokio::time::sleep(TICK).await;
     }
@@ -138,9 +157,22 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Str
     let config = deploy.epoch_config().map_err(|e| e.to_string())?;
     let pair = hotkey_pair(&deploy)?;
     let ours = Hotkey::from_public_key(pair.public_key().0);
-    let chain = connect_chain(&deploy, pair, &log).await?;
+    let mut chain = connect_chain(&deploy, pair, &log).await?;
+    let mut outages = 0u32;
     loop {
-        match watch(&chain, config.netuid, config.burn_uid, &ours).await {
+        let looked = watch(&chain, config.netuid, config.burn_uid, &ours).await;
+        outages = if matches!(looked, Err(sn46_chain::ClientError::Unavailable)) {
+            outages.saturating_add(1)
+        } else {
+            0
+        };
+        if outages >= RECONNECT_AFTER
+            && let Ok(again) = connect_chain(&deploy, hotkey_pair(&deploy)?, &log).await
+        {
+            chain = again;
+            outages = 0;
+        }
+        match looked {
             Ok(Watch::Quiet { head, primary_seen_blocks_ago }) => {
                 let ago = u32::try_from(primary_seen_blocks_ago).unwrap_or(u32::MAX);
                 let beat =
