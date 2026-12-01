@@ -8,6 +8,10 @@ description = "The validator's signer (PRD P6): closes epochs into audited summa
 [lints]
 workspace = true
 
+[[bin]]
+name = "sn46-signer"
+path = "src/main.rs"
+
 [features]
 # Dev builds only: `--corrupt-readback` for the mode B read-back test, and the auditor's
 # `--force-fail` (X11). Release and canary builds refuse it.

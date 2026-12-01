@@ -6,6 +6,8 @@
 //! - [`audit`]: run the independent auditor as its own process and read its signed verdict;
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
+//! - [`settle`]: after the row paid, the credits settled against the claim epoch, rest carried;
+//! - [`primary`]: the loop that does all of it at each boundary.
 //!
 //! The same crate holds the burn-only watchdog; the watchdog role never builds a row.
 #![forbid(unsafe_code)]
@@ -16,6 +18,8 @@ compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in
 pub mod audit;
 pub mod close;
 pub mod gate;
+pub mod primary;
+pub mod settle;
 pub mod submit;
 
 /// What the primary signer works with.
