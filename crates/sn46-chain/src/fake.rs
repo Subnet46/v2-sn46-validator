@@ -62,6 +62,8 @@ struct State {
     /// Blocks the next due epoch is held back (the per-block epoch cap).
     defer: u64,
     pending_server_emission: u64,
+    /// `TotalHotkeyAlpha` per hotkey: every change, as (block, total), oldest first.
+    alpha: BTreeMap<Hotkey, Vec<(u64, u64)>>,
     /// Rao added to the miners' pool per block.
     emission_per_block: u64,
     events: BTreeMap<u64, Vec<Event>>,
@@ -118,6 +120,7 @@ impl FakeChain {
             tempos: vec![(block, subnet.params.tempo)],
             defer: 0,
             pending_server_emission: 0,
+            alpha: BTreeMap::new(),
             emission_per_block: subnet.emission_per_block,
             events: BTreeMap::new(),
             revealed: BTreeMap::new(),
@@ -233,11 +236,53 @@ fn registered(s: &State, row: &[(Uid, u16)]) -> bool {
     row.iter().all(|(uid, _)| s.neurons.iter().any(|n| n.uid == *uid))
 }
 
+/// The row the epoch pays by: under Null the stake leader's; under Yuma, standing in for consensus,
+/// the row of the permit holder with the most stake whose row is inside the activity cutoff. A
+/// fake simplification: the live chain clips rows to stake-weighted consensus (experiment B).
+fn counting_row(s: &State) -> Option<Vec<(Uid, u16)>> {
+    let graph = metagraph_of(s);
+    let uid = match s.params.mode {
+        ConsensusMode::Null => graph.stake_leader()?,
+        ConsensusMode::Yuma => {
+            let fresh = |n: &&Neuron| {
+                s.last_update.get(&n.uid).is_some_and(|at| {
+                    s.block.saturating_sub(*at) <= s.params.activity_cutoff_blocks
+                })
+            };
+            let permitted = graph.neurons.iter().filter(|n| n.validator_permit).filter(fresh);
+            permitted.max_by_key(|n| (n.stake_rao, std::cmp::Reverse(n.uid)))?.uid
+        }
+    };
+    s.weights.get(&uid).cloned()
+}
+
+/// Pays the miners' pool by the counting row, `pool x w / sum(w)` floored, into
+/// `TotalHotkeyAlpha`; a UID of the owner's coldkey is burned, not credited (experiment B).
+fn pay_pool(s: &mut State, block: u64) {
+    let pool = s.pending_server_emission;
+    let Some(row) = counting_row(s) else { return };
+    let sum: u128 = row.iter().map(|(_, w)| u128::from(*w)).sum();
+    if sum == 0 {
+        return;
+    }
+    for (uid, w) in row {
+        let Some(neuron) = s.neurons.iter().find(|n| n.uid == uid).copied() else { continue };
+        if neuron.coldkey == s.owner_coldkey {
+            continue;
+        }
+        let paid = u128::from(pool).saturating_mul(u128::from(w)).checked_div(sum).unwrap_or(0);
+        let paid = u64::try_from(paid).unwrap_or(u64::MAX);
+        debug_assert!(paid <= pool, "no entry is paid more than the pool");
+        let history = s.alpha.entry(neuron.hotkey).or_default();
+        let before = history.last().map_or(0, |(_, total)| *total);
+        history.push((block, before.saturating_add(paid)));
+    }
+}
+
 fn run_epoch(s: &mut State) {
     let block = s.block;
     s.params.last_epoch_block = Block::new(block);
     s.epochs.push(block);
-    s.pending_server_emission = 0;
     // The runtime opens commits with its own block's drand state; finality lag only changes what
     // clients read (Codex pass 3).
     let stored_round = drand_round_at(s, block);
@@ -266,6 +311,10 @@ fn run_epoch(s: &mut State) {
         }
     }
     s.commits = kept;
+    // The boundary's reveals are stored before it pays (spec 497, experiment P): a row revealed
+    // here is the row this epoch pays by (signer Codex pass 1).
+    pay_pool(s, block);
+    s.pending_server_emission = 0;
 }
 
 impl FakeClient {
@@ -442,6 +491,47 @@ impl ChainClient for FakeClient {
         let block = s.block;
         s.last_update.insert(uid, block);
         Ok(Landed { block: Block::new(block) })
+    }
+
+    async fn metagraph_at(&self, netuid: Netuid, block: Block) -> Result<Metagraph, ClientError> {
+        // The fake's neurons never change: the metagraph at any block is today's.
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            Ok(Metagraph { block, ..metagraph_of(s) })
+        })
+    }
+
+    async fn pending_server_emission_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> Result<u64, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            // Collected every block since the last epoch at or before `block`.
+            let last = s.epochs.iter().rev().find(|e| **e <= block.get()).copied().unwrap_or(0);
+            Ok(s.emission_per_block.saturating_mul(block.get().saturating_sub(last)))
+        })
+    }
+
+    async fn hotkey_alpha_at(
+        &self,
+        netuid: Netuid,
+        hotkey: &Hotkey,
+        block: Block,
+    ) -> Result<u64, ClientError> {
+        self.read(|s| {
+            if netuid != s.params.netuid {
+                return Err(ClientError::NoSubnet);
+            }
+            let history = s.alpha.get(hotkey).map_or(&[][..], Vec::as_slice);
+            let at = history.iter().rev().find(|(b, _)| *b <= block.get());
+            Ok(at.map_or(0, |(_, total)| *total))
+        })
     }
 
     async fn revealed_row_at(

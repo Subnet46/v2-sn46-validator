@@ -280,6 +280,24 @@ impl ChainClient for Crossing {
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         self.inner.revealed_row_at(n, b).await
     }
+    async fn metagraph_at(
+        &self,
+        n: Netuid,
+        b: Block,
+    ) -> Result<sn46_chain::Metagraph, ClientError> {
+        self.inner.metagraph_at(n, b).await
+    }
+    async fn pending_server_emission_at(&self, n: Netuid, b: Block) -> Result<u64, ClientError> {
+        self.inner.pending_server_emission_at(n, b).await
+    }
+    async fn hotkey_alpha_at(
+        &self,
+        n: Netuid,
+        h: &sn46_types::ids::Hotkey,
+        b: Block,
+    ) -> Result<u64, ClientError> {
+        self.inner.hotkey_alpha_at(n, h, b).await
+    }
 }
 
 #[tokio::test]

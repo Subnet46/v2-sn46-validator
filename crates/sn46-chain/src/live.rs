@@ -341,6 +341,41 @@ impl ChainClient for LiveChain {
         with_deadline(self.commit_unbounded(n, row, round), FINALIZE_WAIT).await
     }
 
+    async fn metagraph_at(&self, n: Netuid, block: Block) -> Result<Metagraph, ClientError> {
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec497::storage().subtensor_module();
+        let owner = fetch(&at, api.subnet_owner(), (netuid(n),)).await?;
+        let neurons = self.neurons(&at, n).await?;
+        Ok(Metagraph {
+            netuid: n,
+            block: Block::new(at.block_number()),
+            owner_coldkey: Coldkey::from_public_key(owner.0),
+            neurons,
+        })
+    }
+
+    async fn pending_server_emission_at(
+        &self,
+        n: Netuid,
+        block: Block,
+    ) -> Result<u64, ClientError> {
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec497::storage().subtensor_module();
+        Ok(fetch(&at, api.pending_server_emission(), (netuid(n),)).await?.0)
+    }
+
+    async fn hotkey_alpha_at(
+        &self,
+        n: Netuid,
+        hotkey: &Hotkey,
+        block: Block,
+    ) -> Result<u64, ClientError> {
+        let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
+        let api = spec497::storage().subtensor_module();
+        let account = subxt::utils::AccountId32(*hotkey.public_key());
+        Ok(fetch(&at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
+    }
+
     async fn revealed_row_at(
         &self,
         n: Netuid,
