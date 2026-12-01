@@ -310,10 +310,13 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         if !self.write_owed_burn(commit_reveal).await? {
             return Ok(());
         }
-        let Some(planned) = self.planned.take() else { return Ok(()) };
+        if self.planned.is_none() {
+            return Ok(());
+        }
         // A plan is sent only in the epoch right after the one it closed: a later send would be
         // paid at another boundary than the one it is settled against. Missed, it is parked.
         let now_epoch = self.signer.chain.subnet(self.signer.config.netuid).await?.last_epoch_block;
+        let Some(planned) = self.planned.take() else { return Ok(()) };
         if now_epoch > planned.closed.summary.claim_epoch.end() {
             self.planned = Some(planned);
             self.park_unsent();
