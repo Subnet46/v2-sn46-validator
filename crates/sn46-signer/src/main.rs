@@ -107,8 +107,7 @@ async fn run_primary(
     let faults = faults(args)?;
     let pair = hotkey_pair(&deploy)?;
     let hotkey = Hotkey::from_public_key(pair.public_key().0);
-    let chain =
-        LiveChain::connect(&deploy.chain_url, pair).await.map_err(|e| format!("chain: {e}"))?;
+    let chain = connect_chain(&deploy, pair, &log).await?;
     let signer = Signer {
         ledger: sn46_ledger::Ledger::connect(&deploy.ledger_url, 4).map_err(|e| e.to_string())?,
         store: Store::connect(&deploy.ledger_url, 4).map_err(|e| e.to_string())?,
@@ -139,8 +138,7 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Str
     let config = deploy.epoch_config().map_err(|e| e.to_string())?;
     let pair = hotkey_pair(&deploy)?;
     let ours = Hotkey::from_public_key(pair.public_key().0);
-    let chain =
-        LiveChain::connect(&deploy.chain_url, pair).await.map_err(|e| format!("chain: {e}"))?;
+    let chain = connect_chain(&deploy, pair, &log).await?;
     loop {
         match watch(&chain, config.netuid, config.burn_uid, &ours).await {
             Ok(Watch::Quiet { head, primary_seen_blocks_ago }) => {
@@ -164,4 +162,17 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Str
         }
         tokio::time::sleep(WATCH).await;
     }
+}
+
+/// The chain client in the deployment's `chain_checks` mode, logged before connecting.
+async fn connect_chain(
+    deploy: &Deployment,
+    pair: Keypair,
+    log: &Logger,
+) -> Result<LiveChain, String> {
+    let checks = deploy.chain_checks().map_err(|e| e.to_string())?;
+    log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
+    LiveChain::connect_with(&deploy.chain_url, pair, checks)
+        .await
+        .map_err(|e| format!("chain: {e}"))
 }

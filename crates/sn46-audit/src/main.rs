@@ -72,8 +72,7 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
         .map_err(|_| "the auditor key does not load".to_owned())?;
     let store = Store::connect(&deploy.ledger_url, 2).map_err(|e| e.to_string())?;
     let pair = read_only_keypair().ok_or("keypair")?;
-    let chain =
-        LiveChain::connect(&deploy.chain_url, pair).await.map_err(|e| format!("chain: {e}"))?;
+    let chain = connect_chain(&deploy, pair, log).await?;
     let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;
     let hash = stored.as_ref().map_or([0; 32], |s| s.hash);
     let mut outcome =
@@ -93,4 +92,17 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// The chain client in the deployment's `chain_checks` mode, logged before connecting.
+async fn connect_chain(
+    deploy: &Deployment,
+    pair: subxt_signer::sr25519::Keypair,
+    log: &Logger,
+) -> Result<LiveChain, String> {
+    let checks = deploy.chain_checks().map_err(|e| e.to_string())?;
+    log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
+    LiveChain::connect_with(&deploy.chain_url, pair, checks)
+        .await
+        .map_err(|e| format!("chain: {e}"))
 }

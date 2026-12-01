@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{TestDb, auditor_key, signer_key};
 use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict};
+use sn46_chain::ChainChecks;
 use sn46_chain::ChainClient;
 use sn46_chain::live::LiveChain;
 use sn46_epoch::close::EpochConfig;
@@ -55,6 +56,11 @@ fn env(test: &str) -> Option<Env> {
 }
 
 impl Env {
+    /// `SN46_E2E_CHAIN_CHECKS=localnet` for a test chain whose build changes defaults (DO).
+    fn checks(&self) -> ChainChecks {
+        ChainChecks::parse(std::env::var("SN46_E2E_CHAIN_CHECKS").ok().as_deref()).unwrap()
+    }
+
     fn netuid(&self) -> Netuid {
         Netuid::new(u16::try_from(self.state["netuid"].as_u64().unwrap()).unwrap())
     }
@@ -176,12 +182,12 @@ async fn tick_until(
 async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() {
     let Some(e) = env("work_is_paid_by_the_next_epochs_row") else { return };
     let Some(db) = TestDb::new("work_is_paid_by_the_next_epochs_row").await else { return };
-    let chain = LiveChain::connect(&e.url, e.pair("validator")).await.unwrap();
+    let chain = LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap();
     let tempo = u64::from(chain.subnet(e.netuid()).await.unwrap().tempo);
     let epoch = Duration::from_secs(tempo.saturating_mul(13));
     let auditor = InProcess {
         store: db.audit_store.clone(),
-        chain: LiveChain::connect(&e.url, e.pair("validator")).await.unwrap(),
+        chain: LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap(),
         config: e.config(),
     };
     let signer = Signer {

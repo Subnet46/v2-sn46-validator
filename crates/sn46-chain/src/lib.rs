@@ -150,6 +150,8 @@ pub enum ClientError {
     Refused(Refusal),
     #[error("runtime is spec {got}, metadata differs from the one this build was made for")]
     RuntimeMismatch { got: u32 },
+    #[error("chain_checks = \"localnet\" is refused by a release build")]
+    ChecksNotAllowed,
     #[error("the chain answered with something this client cannot read: {0}")]
     Decode(&'static str),
     #[error("no such subnet")]
@@ -390,4 +392,38 @@ pub fn row_lists(row: &WeightRow) -> (Vec<u16>, Vec<u16>) {
     let stored = row.stored();
     debug_assert!(!stored.is_empty(), "a row is never empty");
     stored.iter().map(|(uid, weight)| (uid.get(), *weight)).unzip()
+}
+
+/// How strictly the live client checks the node's metadata against the one it was generated for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChainChecks {
+    /// The whole generated metadata at start, and every storage entry's hash on read.
+    #[default]
+    Strict,
+    /// Test chains only: the spec version at start, storage read without its hash (which covers
+    /// defaults a fast-block build changes). Calls keep their hash checks. Dev builds only.
+    Localnet,
+}
+
+impl ChainChecks {
+    /// The deployment file's `chain_checks` value; absent means `Strict`.
+    pub fn parse(text: Option<&str>) -> Option<Self> {
+        match text {
+            None | Some("strict") => Some(Self::Strict),
+            Some("localnet") => Some(Self::Localnet),
+            Some(_) => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Localnet => "localnet",
+        }
+    }
+
+    /// Whether this build may use the mode: a release build takes only `Strict`.
+    pub fn allowed(self) -> bool {
+        self == Self::Strict || cfg!(debug_assertions)
+    }
 }
