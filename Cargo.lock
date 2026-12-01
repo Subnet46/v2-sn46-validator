@@ -3719,10 +3719,10 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=8e29033f8b6028d11401c8679f1ee031b5597f4a#8e29033f8b6028d11401c8679f1ee031b5597f4a"
 dependencies = [
  "ark-serialize 0.4.2",
  "rand_core 0.6.4",
- "serde_json",
  "sha2 0.10.9",
  "sn46-types",
  "subxt",
@@ -3736,6 +3736,7 @@ dependencies = [
 [[package]]
 name = "sn46-epoch"
 version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-epoch.git?rev=6006c4df42c5b5185b7c90c58767d1d40a6007b7#6006c4df42c5b5185b7c90c58767d1d40a6007b7"
 dependencies = [
  "diesel",
  "diesel-async",
@@ -3745,7 +3746,6 @@ dependencies = [
  "sn46-payout",
  "sn46-types",
  "thiserror 2.0.21",
- "tokio",
  "toml 0.9.12+spec-1.1.0",
 ]
 
@@ -3799,11 +3799,8 @@ dependencies = [
 [[package]]
 name = "sn46-payout"
 version = "0.0.0"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-payout.git?rev=dae6e2f8b39383c4144d4b7a3d3cba2e6c6f80bf#dae6e2f8b39383c4144d4b7a3d3cba2e6c6f80bf"
 dependencies = [
- "num-bigint",
- "num-integer",
- "num-traits",
- "serde_json",
  "sn46-types",
  "thiserror 2.0.21",
 ]
