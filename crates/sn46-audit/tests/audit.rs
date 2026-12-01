@@ -1,0 +1,113 @@
+//! The auditor passes an honest close and fails a summary that is not the ledger's, not the
+//! signer's, or forced (PRD P6 "Tests": the auditor rejects a wrong summary and any change inside
+//! the watermarks).
+
+mod common;
+
+use common::{TestDb, auditor_key, chain, close_like_the_signer, config, last_epoch, signer_key};
+use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict, verdict_is_ok};
+use sn46_chain::ChainClient;
+use sn46_epoch::store::StoredSummary;
+use sn46_hop::signed::{sign_summary, summary_hash};
+use sn46_types::epoch::{ConsensusMode, EpochSummary};
+use sn46_types::ids::Hotkey;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_honest_close_is_audited_ok_and_the_signed_verdict_lets_the_row_out() {
+    let Some(db) = TestDb::new("an_honest_close_is_audited_ok").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    db.settle(1, &[(1, 1_000), (2, 1_200)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let claim = last_epoch(&fake).await;
+    let stored = close_like_the_signer(&db, &fake, claim).await;
+    let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
+    let signer = signer_key().public_key();
+    let outcome =
+        audit_epoch(&db.audit_store, &client, &config(), stored.key, &signer).await.unwrap();
+    assert_eq!(outcome, Outcome::Ok { lines: 1 });
+    let verdict = record_verdict(
+        &db.audit_store,
+        &auditor_key(),
+        Subject { key: stored.key, hash: stored.hash },
+        &outcome,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(verdict_is_ok(&verdict, &auditor_key().public_key()));
+    assert!(!verdict_is_ok(&verdict, &signer), "only the auditor's key counts");
+    let read = db.store.verdict(stored.key, &stored.hash).await.unwrap().unwrap();
+    assert_eq!(read, verdict);
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_the_ledger_does_not_give_or_the_signer_did_not_sign_fails() {
+    let Some(db) = TestDb::new("a_summary_the_ledger_does_not_give_fails").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let claim = last_epoch(&fake).await;
+    let honest = close_like_the_signer(&db, &fake, claim).await;
+    let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
+    let signer = signer_key().public_key();
+    // Signed by another key: refused before anything is read.
+    let stranger = sn46_hop::crypto::SigningKey::from_seed(&[99; 32]).unwrap().public_key();
+    let outcome =
+        audit_epoch(&db.audit_store, &client, &config(), honest.key, &stranger).await.unwrap();
+    assert!(matches!(outcome, Outcome::Fail { why: "signature", .. }), "{outcome:?}");
+    // A summary claiming more than the ledger holds, properly signed, stored for the next epoch.
+    fake.advance(fake.blocks_to_epoch());
+    let next = last_epoch(&fake).await;
+    db.sql(&format!(
+        "INSERT INTO validator.epoch_payouts VALUES ({}, 5, '\\x{}', 1000, 0, 1000, 0, '\\x{}')",
+        honest.key,
+        "07".repeat(32),
+        sn46_epoch::deploy::to_hex(&honest.hash)
+    ))
+    .await
+    .unwrap();
+    let mut forged = close_like_the_signer(&db, &fake, next).await;
+    let mut summary = EpochSummary::parse(&forged.bytes).unwrap();
+    let line = summary.miners.first_mut().unwrap();
+    line.claim = sn46_types::units::Owed::new(sn46_types::units::Units::new(1_000_000));
+    forged = StoredSummary {
+        hash: summary_hash(&summary),
+        bytes: summary.to_bytes(),
+        signature: sign_summary(&signer_key(), &summary).to_vec(),
+        ..forged
+    };
+    db.sql(&format!("DELETE FROM validator.summaries WHERE epoch = {}", forged.key)).await.unwrap();
+    db.store.store_summary(&forged).await.unwrap();
+    let outcome =
+        audit_epoch(&db.audit_store, &client, &config(), forged.key, &signer).await.unwrap();
+    assert!(matches!(outcome, Outcome::Fail { why: "recomputed", .. }), "{outcome:?}");
+    let _ = client.head().await.unwrap();
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_carried_balance_the_credits_do_not_leave_fails_the_next_audit() {
+    let Some(db) = TestDb::new("a_carried_balance_the_credits_do_not_leave").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let first = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
+    fake.advance(fake.blocks_to_epoch());
+    // The signer wrote 5,000 carried where nothing was credited on a 1,000 claim.
+    db.sql(&format!(
+        "INSERT INTO validator.epoch_payouts VALUES ({}, 5, '\\x{}', 1000, 0, 5000, 0, '\\x{}')",
+        first.key,
+        "07".repeat(32),
+        sn46_epoch::deploy::to_hex(&first.hash)
+    ))
+    .await
+    .unwrap();
+    let next = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
+    let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
+    let signer = signer_key().public_key();
+    let outcome =
+        audit_epoch(&db.audit_store, &client, &config(), next.key, &signer).await.unwrap();
+    assert!(matches!(outcome, Outcome::Fail { why: "previous settlement", .. }), "{outcome:?}");
+    db.finish().await;
+}

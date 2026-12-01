@@ -1,0 +1,59 @@
+//! Asking the auditor. It runs as its own process with its own database role and key
+//! (ADR 0018); the signer only reads the verdict back and checks the auditor's signature on it.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use sn46_audit::verdict_is_ok;
+use sn46_epoch::store::Store;
+use sn46_types::trust::PublicKey;
+
+use crate::SignerError;
+
+/// The longest an audit may take: it reads one epoch of the ledger and the chain at one block.
+pub const AUDIT_WAIT: Duration = Duration::from_secs(300);
+
+/// Something that audits the summary of an epoch and stores its verdict.
+pub trait Auditor: Send + Sync {
+    fn audit(
+        &self,
+        key: i64,
+        force_fail: bool,
+    ) -> impl Future<Output = Result<(), SignerError>> + Send;
+}
+
+/// The auditor binary, run once per epoch with its own deployment file.
+#[derive(Debug, Clone)]
+pub struct ProcessAuditor {
+    pub bin: PathBuf,
+    pub config: PathBuf,
+}
+
+impl Auditor for ProcessAuditor {
+    async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
+        let mut command = tokio::process::Command::new(&self.bin);
+        command.arg(&self.config).arg(key.to_string()).kill_on_drop(true);
+        if force_fail {
+            command.arg("--force-fail");
+        }
+        let run = tokio::time::timeout(AUDIT_WAIT, command.status()).await;
+        let status = run
+            .map_err(|_| SignerError::Auditor("timed out".into()))?
+            .map_err(|e| SignerError::Auditor(e.to_string()))?;
+        if !status.success() {
+            return Err(SignerError::Auditor(format!("exited with {status}")));
+        }
+        Ok(())
+    }
+}
+
+/// Whether the latest verdict on summary `hash` of epoch `key` is an `ok` the auditor signed.
+pub async fn audited_ok(
+    store: &Store,
+    auditor: &PublicKey,
+    key: i64,
+    hash: &[u8; 32],
+) -> Result<bool, SignerError> {
+    let verdict = store.verdict(key, hash).await?;
+    Ok(verdict.is_some_and(|v| verdict_is_ok(&v, auditor)))
+}
