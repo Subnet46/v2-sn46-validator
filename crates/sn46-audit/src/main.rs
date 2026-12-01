@@ -1,0 +1,108 @@
+//! `sn46-audit <deployment file> <epoch key> [--force-fail]`: audits one epoch's summary and
+//! writes the signed verdict. Exit 0 when a verdict was written (ok or fail), 1 when none could
+//! be, 2 on bad arguments. The signer runs it after storing a summary.
+
+use std::io::Write as _;
+use std::process::ExitCode;
+
+use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict};
+use sn46_chain::live::LiveChain;
+use sn46_epoch::deploy::{Deployment, hex32};
+use sn46_epoch::store::Store;
+use sn46_hop::crypto::SigningKey;
+use sn46_log::Level;
+use sn46_log::events::AuditEvent;
+use sn46_log::sink::Logger;
+use sn46_types::ids::{Block, EpochId, UnixMillis};
+
+const USAGE: &str = "usage: sn46-audit <deployment file> <epoch key> [--force-fail (dev)]";
+
+fn now() -> UnixMillis {
+    let since =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    UnixMillis::new(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn complain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "sn46-audit: {line}");
+}
+
+/// The keypair the read-only chain client is built with: the auditor never submits anything.
+fn read_only_keypair() -> Option<subxt_signer::sr25519::Keypair> {
+    subxt_signer::sr25519::Keypair::from_secret_key([7; 32]).ok()
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (Some(file), Some(key)) = (args.first(), args.get(1).and_then(|k| k.parse::<i64>().ok()))
+    else {
+        complain(USAGE);
+        return ExitCode::from(2);
+    };
+    let force_fail = args.iter().any(|a| a == "--force-fail");
+    #[cfg(not(feature = "dev"))]
+    if force_fail {
+        complain("--force-fail exists only in dev builds");
+        return ExitCode::from(2);
+    }
+    let Ok((log, writer)) = Logger::start(std::io::stdout(), Level::Info, 1_000) else {
+        return ExitCode::FAILURE;
+    };
+    let done = run(file, key, force_fail, &log).await;
+    drop(log);
+    let _ = writer.join();
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            complain(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    let deploy = Deployment::parse(&text).map_err(|e| e.to_string())?;
+    let config = deploy.epoch_config().map_err(|e| e.to_string())?;
+    let signer = hex32(&deploy.signer_public_key).map_err(|e| e.to_string())?;
+    let seed_text =
+        std::fs::read_to_string(&deploy.key_file).map_err(|e| format!("key file: {e}"))?;
+    let auditor = SigningKey::from_seed(&hex32(&seed_text).map_err(|e| e.to_string())?)
+        .map_err(|_| "the auditor key does not load".to_owned())?;
+    let store = Store::connect(&deploy.ledger_url, 2).map_err(|e| e.to_string())?;
+    let pair = read_only_keypair().ok_or("keypair")?;
+    let chain = connect_chain(&deploy, pair, log).await?;
+    let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;
+    let hash = stored.as_ref().map_or([0; 32], |s| s.hash);
+    let mut outcome =
+        audit_epoch(&store, &chain, &config, key, &signer).await.map_err(|e| e.to_string())?;
+    if force_fail {
+        outcome = Outcome::Fail { why: "forced", detail: "forced by --force-fail (dev)".into() };
+    }
+    record_verdict(&store, &auditor, Subject { key, hash }, &outcome, now().get())
+        .await
+        .map_err(|e| e.to_string())?;
+    // The log names the epoch by its key block (a one-block id always builds).
+    let block = Block::new(u64::try_from(key).unwrap_or(0));
+    if let Some(epoch) = EpochId::new(config.network, config.netuid, block, block) {
+        match outcome {
+            Outcome::Ok { lines } => log.log(now(), &AuditEvent::AuditOk { epoch, lines }),
+            Outcome::Fail { why, .. } => log.log(now(), &AuditEvent::AuditFail { epoch, why }),
+        }
+    }
+    Ok(())
+}
+
+/// The chain client in the deployment's `chain_checks` mode, logged before connecting.
+async fn connect_chain(
+    deploy: &Deployment,
+    pair: subxt_signer::sr25519::Keypair,
+    log: &Logger,
+) -> Result<LiveChain, String> {
+    let checks = deploy.chain_checks().map_err(|e| e.to_string())?;
+    log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
+    LiveChain::connect_with(&deploy.chain_url, pair, checks)
+        .await
+        .map_err(|e| format!("chain: {e}"))
+}

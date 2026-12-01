@@ -1,0 +1,296 @@
+//! The primary through whole epochs on the fake chain and a real ledger database (PRD P6 mode B
+//! tests): work of N paid by the row set during N+1 with the miner weighted, the burn row put back
+//! after the payout, settled against what the chain credited; a forced audit failure sends burn
+//! and the miner's claim is carried; a corrupted read-back restores burn.
+
+#[path = "../../sn46-audit/tests/common/mod.rs"]
+mod common;
+
+use common::{NETUID, TestDb, VALIDATOR, auditor_key, chain, config, signer_key};
+use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict};
+use sn46_chain::ChainClient;
+use sn46_chain::fake::{FakeChain, FakeClient};
+use sn46_epoch::store::Store;
+use sn46_log::Level;
+use sn46_log::sink::Logger;
+use sn46_signer::audit::Auditor;
+use sn46_signer::primary::{Faults, Primary};
+use sn46_signer::{Signer, SignerError};
+use sn46_types::epoch::ConsensusMode;
+use sn46_types::ids::{Hotkey, Uid};
+
+/// The auditor in process, with its own handles and key.
+struct InProcess {
+    store: Store,
+    chain: FakeClient,
+}
+
+impl Auditor for InProcess {
+    async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
+        let signer = signer_key().public_key();
+        let mut outcome =
+            audit_epoch(&self.store, &self.chain, &config(), key, &signer).await.unwrap();
+        if force_fail {
+            outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
+        }
+        let hash = self.store.summary_at(key).await.unwrap().unwrap().hash;
+        record_verdict(&self.store, &auditor_key(), Subject { key, hash }, &outcome, 1)
+            .await
+            .unwrap();
+        Ok(())
+    }
+}
+
+fn primary(db: &TestDb, fake: &FakeChain, faults: Faults) -> Primary<FakeClient, InProcess> {
+    let client = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let signer = Signer {
+        ledger: db.val_ledger.clone(),
+        store: db.store.clone(),
+        chain: client.clone(),
+        config: config(),
+        key: signer_key(),
+        auditor: auditor_key().public_key(),
+        hotkey: Hotkey::from_public_key(VALIDATOR),
+    };
+    let (log, _writer) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
+    let auditor = InProcess { store: db.audit_store.clone(), chain: client };
+    Primary::new(signer, auditor, faults, log)
+}
+
+/// To the next boundary, ticking there; then through the rate limit, ticking.
+async fn next_epoch(p: &mut Primary<FakeClient, InProcess>, fake: &FakeChain) {
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    fake.advance(6);
+    p.tick().await.unwrap();
+    fake.advance(6);
+    p.tick().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_pays_the_miner_for_its_work_then_burns_by_default_and_carries_on_failure() {
+    let Some(db) = TestDb::new("mode_b_pays_the_miner").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap(); // starts mid-epoch
+    db.settle(1, &[(1, 1_000), (2, 1_200)]).await;
+    next_epoch(&mut p, &fake).await; // closes the epoch with the work, sets the row
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let stored = ours.weights(NETUID, Uid::new(1)).await.unwrap();
+    assert!(stored.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0), "{stored:?}");
+    // The next boundary pays the row: settled against the credits, then burn goes back.
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let settled = p.last_settlement().unwrap();
+    let line = settled.lines.first().unwrap();
+    assert_eq!(line.carried.claim.units().get(), 2_200);
+    // Paid to within one weight step of the pool (40 alpha at 1,000,000 units: about 610 units),
+    // the rest carried as dust (P2).
+    let step = 40_000_000 / 65_535;
+    let (applied, after) =
+        (line.carried.applied.units().get(), line.carried.balance_after.units().get());
+    assert_eq!(applied + after, 2_200, "{line:?}");
+    assert!(after < step && line.credited.get() > 2_200 - step, "{line:?}");
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+    // A forced audit failure: the burn row is sent and the claim carried.
+    p.faults.force_fail_audit = true;
+    db.settle(3, &[(3, 1_000)]).await;
+    fake.advance(6);
+    p.tick().await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    fake.advance(6);
+    p.tick().await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let carried = p.last_settlement().unwrap().lines.first().unwrap().carried;
+    assert_eq!(carried.applied.units().get(), 0, "nothing paid while the audit fails");
+    assert!(carried.balance_after.units().get() >= 1_000, "the claim is carried: {carried:?}");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupted_read_back_puts_the_burn_row_back() {
+    let Some(db) = TestDb::new("a_corrupted_read_back_puts_burn_back").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults { corrupt_readback: true, ..Faults::default() });
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    next_epoch(&mut p, &fake).await;
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+    db.finish().await;
+}
+
+/// An auditor that never runs: the close is stored, the audit is not.
+struct Broken;
+
+impl Auditor for Broken {
+    async fn audit(&self, _key: i64, _force_fail: bool) -> Result<(), SignerError> {
+        Err(SignerError::Auditor("exited with 1".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_whose_audit_cannot_run_falls_back_to_the_burn_row() {
+    let Some(db) = TestDb::new("a_close_whose_audit_cannot_run").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    // A real row was paying before: the fallback must replace it, not leave it.
+    let real = sn46_types::epoch::WeightRow::for_mode(
+        ConsensusMode::Null,
+        vec![(Uid::new(5), 65_535)],
+        (Uid::new(0), 1),
+    )
+    .unwrap();
+    ours.set_weights(NETUID, &real).await.unwrap();
+    let mut p = primary(&db, &fake, Faults::default());
+    let signer = std::mem::replace(&mut p.signer, primary(&db, &fake, Faults::default()).signer);
+    let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
+    let mut broken = Primary::new(signer, Broken, Faults::default(), log);
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(6);
+    let _ = broken.tick().await;
+    fake.advance(fake.blocks_to_epoch());
+    assert!(broken.tick().await.is_err(), "the audit failure is reported");
+    fake.advance(6);
+    let _ = broken.tick().await;
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_primary_settles_the_epoch_its_predecessor_left_unsettled() {
+    let Some(db) = TestDb::new("a_restarted_primary_settles").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut first = primary(&db, &fake, Faults::default());
+    first.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    next_epoch(&mut first, &fake).await; // closed and sent, then the process dies
+    let key = sn46_epoch::key_of(&first_summary_epoch(&db).await).unwrap();
+    drop(first);
+    let mut second = primary(&db, &fake, Faults::default());
+    second.tick().await.unwrap(); // recovers the unsettled summary
+    fake.advance(fake.blocks_to_epoch());
+    second.tick().await.unwrap();
+    assert!(db.store.settled(key).await.unwrap(), "the recovered epoch was settled");
+    db.finish().await;
+}
+
+async fn first_summary_epoch(db: &TestDb) -> sn46_types::ids::EpochId {
+    let latest = db.store.summary_before(i64::MAX).await.unwrap().unwrap();
+    sn46_types::epoch::EpochSummary::parse(&latest.bytes).unwrap().claim_epoch
+}
+
+#[test]
+fn an_owed_burn_is_written_the_way_the_chain_takes_it_now() {
+    use sn46_signer::primary::burn_owed;
+    assert_eq!(burn_owed(false, true, false), (true, false), "commit owed, commit-reveal now off");
+    assert_eq!(burn_owed(true, false, true), (false, true), "set owed, commit-reveal now on");
+    assert_eq!(burn_owed(false, false, true), (false, false));
+    assert_eq!(burn_owed(true, true, false), (true, false));
+}
+
+/// The auditor in process, whose process fails while `down` is set.
+struct Flaky {
+    down: std::sync::atomic::AtomicBool,
+    inner: InProcess,
+}
+
+impl Auditor for Flaky {
+    async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
+        if self.down.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(SignerError::Auditor("exited with 1".into()));
+        }
+        self.inner.audit(key, force_fail).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_whose_audit_process_failed_is_still_settled_and_later_closes_go_on() {
+    let Some(db) = TestDb::new("a_close_whose_audit_failed_settles").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let base = primary(&db, &fake, Faults::default());
+    let client = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let flaky = Flaky {
+        down: std::sync::atomic::AtomicBool::new(true),
+        inner: InProcess { store: db.audit_store.clone(), chain: client },
+    };
+    let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
+    let mut p = Primary::new(base.signer, flaky, Faults::default(), log);
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    assert!(p.tick().await.is_err(), "the audit process failed");
+    let first = sn46_epoch::key_of(&first_summary_epoch(&db).await).unwrap();
+    p.auditor.down.store(false, std::sync::atomic::Ordering::Release);
+    for _ in 0..3 {
+        for step in [6, fake.blocks_to_epoch(), 6, 6] {
+            fake.advance(step);
+            let _ = p.tick().await;
+        }
+    }
+    assert!(db.store.settled(first).await.unwrap(), "the failed-audit close was settled");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_burn_row_naming_a_miner_is_never_written() {
+    let Some(db) = TestDb::new("a_fallback_burn_naming_a_miner").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    // A misconfigured burn UID: a registered miner, not the owner's.
+    p.signer.config.burn_uid = Uid::new(5);
+    assert!(p.tick().await.is_err(), "the start-up burn is refused");
+    fake.advance(6);
+    let _ = p.tick().await;
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let stored = ours.weights(NETUID, Uid::new(1)).await.unwrap();
+    assert!(!stored.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0), "{stored:?}");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_close_whose_sends_kept_failing_past_its_boundary_is_still_settled() {
+    let Some(db) = TestDb::new("a_close_whose_sends_kept_failing").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    // Every write refused for longer than an epoch.
+    fake.set_rate_limit(10_000);
+    fake.advance(fake.blocks_to_epoch());
+    let _ = p.tick().await;
+    let first = sn46_epoch::key_of(&first_summary_epoch(&db).await).unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    let _ = p.tick().await;
+    fake.set_rate_limit(1);
+    for _ in 0..3 {
+        fake.advance(6);
+        let _ = p.tick().await;
+        fake.advance(fake.blocks_to_epoch());
+        let _ = p.tick().await;
+    }
+    assert!(db.store.settled(first).await.unwrap(), "the unsent close was settled");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_whose_recovery_fails_still_puts_the_burn_row_back() {
+    let Some(db) = TestDb::new("a_restart_whose_recovery_fails").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let real = sn46_types::epoch::WeightRow::for_mode(
+        ConsensusMode::Null,
+        vec![(Uid::new(5), 65_535)],
+        (Uid::new(0), 1),
+    )
+    .unwrap();
+    ours.set_weights(NETUID, &real).await.unwrap();
+    let mut p = primary(&db, &fake, Faults::default());
+    // The database goes away before the restart's recovery can read it.
+    db.finish().await;
+    fake.advance(6);
+    assert!(p.tick().await.is_err(), "recovery failed");
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+}
