@@ -3814,6 +3814,7 @@ version = "0.0.0"
 dependencies = [
  "diesel",
  "diesel-async",
+ "serde_json",
  "sn46-audit",
  "sn46-chain",
  "sn46-epoch",
