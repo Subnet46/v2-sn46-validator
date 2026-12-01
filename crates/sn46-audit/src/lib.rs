@@ -135,7 +135,8 @@ async fn verify_previous<C: ChainClient>(
     if rows.len() != summary.miners.len() {
         return Ok(Err("payout lines are not the summary's lines".into()));
     }
-    let Some(paid_at) = paying_boundary(chain, config.netuid, summary.claim_epoch.end()).await?
+    let Some(paid_at) =
+        paying_boundary(chain, config.netuid, summary.claim_epoch.end(), &config.validator).await?
     else {
         return Ok(Err("the previous epoch has not been paid".into()));
     };

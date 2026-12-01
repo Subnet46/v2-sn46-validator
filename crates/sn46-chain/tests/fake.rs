@@ -308,3 +308,37 @@ async fn a_row_revealed_at_a_boundary_is_the_row_that_boundary_pays() {
     let after = ours.hotkey_alpha_at(NETUID, &hot(4), epoch).await.unwrap();
     assert!(after > before, "the revealed row paid at its own boundary");
 }
+
+#[tokio::test]
+async fn a_reveal_that_lands_after_its_epoch_pays_at_the_next_one() {
+    // The DO localnet (1 Dec): the epoch at 1697729 ran by the old row, the reveal was in 1697730.
+    let fake = chain(ConsensusMode::Null, true);
+    fake.set_tempo(360);
+    fake.set_reveal_lag(1);
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(2);
+    let ours = fake.client(hot(2));
+    let row =
+        WeightRow::for_mode(ConsensusMode::Null, vec![(Uid::new(3), 65_535)], (Uid::new(0), 10))
+            .unwrap();
+    let committed = sn46_chain::commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let chain = ours.clone();
+    let paid = move |b: Block| {
+        let chain = chain.clone();
+        async move {
+            let before = Block::new(b.get() - 1);
+            let earlier = chain.hotkey_alpha_at(NETUID, &hot(4), before).await.unwrap();
+            chain.hotkey_alpha_at(NETUID, &hot(4), b).await.unwrap() > earlier
+        }
+    };
+    assert!(!paid(epoch).await, "the epoch ran by the old row");
+    fake.advance(sn46_chain::REVEAL_LAG_MAX);
+    let revealed = sn46_chain::confirm_reveal(&ours, NETUID, &hot(2), &committed).await.unwrap();
+    assert_eq!(revealed.get(), epoch.get() + 1);
+    fake.advance(fake.blocks_to_epoch());
+    let next = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    assert_eq!(sn46_chain::first_epoch_from(&ours, NETUID, revealed).await.unwrap(), Some(next));
+    assert!(paid(next).await, "the revealed row paid at the next epoch");
+}

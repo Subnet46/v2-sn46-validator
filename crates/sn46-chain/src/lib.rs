@@ -269,11 +269,12 @@ pub trait ChainClient: Send + Sync {
         netuid: Netuid,
         uid: Uid,
     ) -> impl Future<Output = Result<Block, ClientError>> + Send;
-    /// When the block opened a commit of this client's hotkey (`TimelockedWeightsRevealed`), the
-    /// row stored for it at the end of that block; `None` when it opened none.
+    /// When the block opened a commit of `who` (`TimelockedWeightsRevealed`), the row stored for
+    /// it at the end of that block; `None` when it opened none.
     fn revealed_row_at(
         &self,
         netuid: Netuid,
+        who: &Hotkey,
         block: Block,
     ) -> impl Future<Output = Result<Option<Vec<(Uid, u16)>>, ClientError>> + Send;
 }
@@ -330,16 +331,21 @@ pub async fn commit_for_next_boundary<C: ChainClient>(
     Ok(Committed { landed, round, boundary, row: row.stored() })
 }
 
-/// After the boundary: the commit is a submission only if the epoch that actually ran for its
-/// boundary (the first at or after it, however late the per-block cap pushed it) opened a commit
-/// of ours and stored exactly the committed row (Codex passes 2 and 5). Pending until that epoch
-/// has run, within `DEFERRAL_LIMIT_BLOCKS`; asked late, it still judges that epoch, so a later
-/// commit's reveal never confirms it.
+/// The most blocks after its epoch that a boundary's reveals land: 0 on experiment P's local chain,
+/// 1 on the DO localnet (1 Dec, block 1697730 for the epoch at 1697729). A row revealed after its
+/// epoch pays at the next one ([`first_epoch_from`]).
+pub const REVEAL_LAG_MAX: u64 = 8;
+
+/// Mode A: the block that revealed `committed` for `who`, once its boundary has run and the
+/// reveal is stored with exactly the committed row. `RevealPending` until the epoch has run and
+/// `REVEAL_LAG_MAX` blocks after it have been searched; `NotRevealed` when the commit was lost or
+/// another row was stored.
 pub async fn confirm_reveal<C: ChainClient>(
     chain: &C,
     netuid: Netuid,
+    who: &Hotkey,
     committed: &Committed,
-) -> Result<(), ClientError> {
+) -> Result<Block, ClientError> {
     let head = chain.head().await?.block;
     let first = committed.boundary.get();
     if head.get() < first {
@@ -360,10 +366,42 @@ pub async fn confirm_reveal<C: ChainClient>(
         epoch = earlier;
     }
     debug_assert!(epoch >= first, "judged at an epoch at or after the boundary");
-    match chain.revealed_row_at(netuid, Block::new(epoch)).await? {
-        Some(stored) if stored == committed.row => Ok(()),
-        _ => Err(ClientError::NotRevealed),
+    let last = epoch.saturating_add(REVEAL_LAG_MAX);
+    for block in epoch..=last.min(head.get()) {
+        match chain.revealed_row_at(netuid, who, Block::new(block)).await? {
+            Some(stored) if stored == committed.row => return Ok(Block::new(block)),
+            Some(_) => return Err(ClientError::NotRevealed),
+            None => {}
+        }
     }
+    Err(if head.get() < last { ClientError::RevealPending } else { ClientError::NotRevealed })
+}
+
+/// The most epochs walked back to the first at or after a block: about ten days of six-hour
+/// epochs.
+pub const FIRST_EPOCH_WALK_MAX: u32 = 40;
+
+/// The first epoch block at or after `block`; `None` while none has run since.
+pub async fn first_epoch_from<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    block: Block,
+) -> Result<Option<Block>, ClientError> {
+    let head = chain.head().await?.block;
+    let mut epoch = chain.last_epoch_at(netuid, head).await?;
+    if epoch < block {
+        return Ok(None);
+    }
+    // An outage may have spanned several epochs.
+    for _ in 0..FIRST_EPOCH_WALK_MAX {
+        let Some(before) = epoch.get().checked_sub(1) else { break };
+        let earlier = chain.last_epoch_at(netuid, Block::new(before)).await?;
+        if earlier < block {
+            return Ok(Some(epoch));
+        }
+        epoch = earlier;
+    }
+    Err(ClientError::Decode("the first epoch is further back than a walk goes"))
 }
 
 /// The block of the next epoch boundary: on spec 497 `LastEpochBlock + tempo`, observed on the

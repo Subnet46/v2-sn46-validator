@@ -185,12 +185,12 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let Some(sent) = &self.sent else { return Ok(()) };
         let netuid = self.signer.config.netuid;
         let claim_end = sent.closed.summary.claim_epoch.end();
-        let Some(paid_at) = paying_boundary(&self.signer.chain, netuid, claim_end).await? else {
-            return Ok(());
-        };
+        let validator = self.signer.config.validator;
+        let paying = paying_boundary(&self.signer.chain, netuid, claim_end, &validator).await?;
+        let Some(paid_at) = paying else { return Ok(()) };
         let epoch = sent.closed.summary.claim_epoch;
         if let Some(commit) = &sent.commit
-            && let Err(e) = confirm_plan(&self.signer.chain, netuid, commit).await
+            && let Err(e) = confirm_plan(&self.signer.chain, netuid, &validator, commit).await
         {
             if e == ClientError::RevealPending {
                 return Ok(());

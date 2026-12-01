@@ -13,7 +13,7 @@ use sn46_chain::{
 };
 use sn46_payout::submit::read_back;
 use sn46_types::epoch::WeightRow;
-use sn46_types::ids::{Netuid, Uid};
+use sn46_types::ids::{Block, Hotkey, Netuid, Uid};
 
 use crate::gate::Plan;
 
@@ -33,9 +33,10 @@ pub async fn commit_plan<C: ChainClient>(
 pub async fn confirm_plan<C: ChainClient>(
     chain: &C,
     netuid: Netuid,
+    who: &Hotkey,
     committed: &Committed,
-) -> Result<(), ClientError> {
-    confirm_reveal(chain, netuid, committed).await
+) -> Result<Block, ClientError> {
+    confirm_reveal(chain, netuid, who, committed).await
 }
 
 /// What a mode B submission found when it read the row back.
