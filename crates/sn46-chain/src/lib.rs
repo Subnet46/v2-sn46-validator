@@ -239,6 +239,27 @@ pub trait ChainClient: Send + Sync {
         row: &WeightRow,
         round: u64,
     ) -> impl Future<Output = Result<Landed, ClientError>> + Send;
+    /// The subnet's neurons and owner as of `block`: the auditor rebuilds a close from the same
+    /// block the signer read.
+    fn metagraph_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<Metagraph, ClientError>> + Send;
+    /// `PendingServerEmission` as of `block`: the miners' pool collected by then.
+    fn pending_server_emission_at(
+        &self,
+        netuid: Netuid,
+        block: Block,
+    ) -> impl Future<Output = Result<u64, ClientError>> + Send;
+    /// `TotalHotkeyAlpha[hotkey, netuid]` as of `block`, in rao. What an epoch credited a miner is
+    /// its change across the epoch block (experiment B).
+    fn hotkey_alpha_at(
+        &self,
+        netuid: Netuid,
+        hotkey: &Hotkey,
+        block: Block,
+    ) -> impl Future<Output = Result<u64, ClientError>> + Send;
     /// When the block opened a commit of this client's hotkey (`TimelockedWeightsRevealed`), the
     /// row stored for it at the end of that block; `None` when it opened none.
     fn revealed_row_at(

@@ -242,3 +242,69 @@ async fn a_row_naming_an_unregistered_uid_is_refused_and_a_commit_of_one_never_o
     assert!(fake.events_at(epoch).is_empty());
     assert!(ours.weights(NETUID, Uid::new(1)).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn an_epoch_pays_the_pool_by_the_counting_row_into_hotkey_alpha_and_burns_the_owner_uid() {
+    // The signer settles against `TotalHotkeyAlpha` changes across the epoch block (experiment B):
+    // the fake pays `pool x w / sum(w)` there, and a UID of the owner's coldkey is burned.
+    let mut subnet_neurons =
+        vec![neuron(0, 0, false), neuron(1, 10_000, true), neuron(3, 0, false)];
+    subnet_neurons[0].coldkey = Coldkey::from_public_key([1; 32]);
+    let fake = FakeChain::new(FakeSubnet {
+        runtime: RUNTIME,
+        params: SubnetParams {
+            netuid: NETUID,
+            tempo: 40,
+            mode: ConsensusMode::Null,
+            commit_reveal: false,
+            weights_rate_limit: 0,
+            activity_cutoff_blocks: sn46_chain::activity_cutoff_blocks(13_889, 40),
+            last_epoch_block: Block::new(1_000),
+            reveal_period_epochs: 1,
+            version_key: 0,
+        },
+        owner_coldkey: Coldkey::from_public_key([1; 32]),
+        neurons: subnet_neurons,
+        emission_per_block: 410,
+    });
+    let ours = fake.client(hot(2));
+    let row = WeightRow::for_mode(
+        ConsensusMode::Null,
+        vec![(Uid::new(3), 65_535)],
+        (Uid::new(0), 20_000),
+    )
+    .unwrap();
+    ours.set_weights(NETUID, &row).await.unwrap();
+    let before = ours.head().await.unwrap().block;
+    let to_epoch = fake.blocks_to_epoch();
+    fake.advance(to_epoch);
+    let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let pool = ours.pending_server_emission_at(NETUID, Block::new(epoch.get() - 1)).await.unwrap();
+    assert_eq!(pool, 410 * 39, "collected every block since the last epoch");
+    let miner_before = ours.hotkey_alpha_at(NETUID, &hot(4), before).await.unwrap();
+    let miner_after = ours.hotkey_alpha_at(NETUID, &hot(4), epoch).await.unwrap();
+    let pool_at_epoch = 410 * 40;
+    assert_eq!(miner_after - miner_before, pool_at_epoch * 65_535 / 85_535);
+    let owner_credit = ours.hotkey_alpha_at(NETUID, &hot(1), epoch).await.unwrap();
+    assert_eq!(owner_credit, 0, "the owner's UID is burned, not credited");
+    let graph = ours.metagraph_at(NETUID, before).await.unwrap();
+    assert_eq!(graph.block, before);
+}
+
+#[tokio::test]
+async fn a_row_revealed_at_a_boundary_is_the_row_that_boundary_pays() {
+    let fake = chain(ConsensusMode::Null, true);
+    fake.set_tempo(360);
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(2);
+    let ours = fake.client(hot(2));
+    let row =
+        WeightRow::for_mode(ConsensusMode::Null, vec![(Uid::new(3), 65_535)], (Uid::new(0), 10))
+            .unwrap();
+    sn46_chain::commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    let epoch = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let before = ours.hotkey_alpha_at(NETUID, &hot(4), Block::new(epoch.get() - 1)).await.unwrap();
+    let after = ours.hotkey_alpha_at(NETUID, &hot(4), epoch).await.unwrap();
+    assert!(after > before, "the revealed row paid at its own boundary");
+}
