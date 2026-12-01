@@ -39,7 +39,7 @@ async fn commit_and_reveal(net: &Localnet, chain: &impl ChainClient, row: &Weigh
     // Pending until the deferral window after the boundary has been seen in full; bounded.
     let decided = Instant::now() + Duration::from_secs(120);
     loop {
-        match confirm_reveal(chain, net.netuid, &committed).await {
+        match confirm_reveal(chain, net.netuid, &net.hotkey("validator"), &committed).await {
             Err(
                 sn46_chain::ClientError::RevealPending
                 | sn46_chain::ClientError::BoundaryNotReached,
@@ -47,7 +47,7 @@ async fn commit_and_reveal(net: &Localnet, chain: &impl ChainClient, row: &Weigh
                 assert!(Instant::now() < decided, "the reveal window never closed");
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            other => break other.unwrap(),
+            other => break drop(other.unwrap()),
         }
     }
     let stored = chain.weights(net.netuid, net.uid("validator")).await.unwrap();

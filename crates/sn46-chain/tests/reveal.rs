@@ -12,6 +12,7 @@ use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Block, Coldkey, Hotkey, Netuid, Uid};
 
 const NETUID: Netuid = Netuid::new(2);
+const OURS: Hotkey = Hotkey::from_public_key([2; 32]);
 
 fn head(block: u64, ms: u64) -> Head {
     Head { block: Block::new(block), timestamp_ms: ms }
@@ -101,13 +102,13 @@ fn chain() -> FakeChain {
 async fn a_commit_for_the_next_boundary_is_confirmed_by_its_reveal() {
     let fake = chain();
     fake.advance(100);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     assert!(committed.round > ours.drand_round().await.unwrap());
     fake.advance(fake.blocks_to_epoch());
     assert_eq!(ours.subnet(NETUID).await.unwrap().last_epoch_block, committed.boundary);
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
     assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), row.stored());
 }
 
@@ -115,12 +116,21 @@ async fn a_commit_for_the_next_boundary_is_confirmed_by_its_reveal() {
 async fn a_commit_the_chain_cannot_open_in_time_is_not_revealed() {
     let fake = chain();
     fake.advance(100);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     fake.set_drand_lag(1_000); // the chain's drand store falls behind
     fake.advance(fake.blocks_to_epoch());
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Err(ClientError::NotRevealed));
+    // Pending until every block a late reveal may land in is on chain.
+    assert_eq!(
+        confirm_reveal(&ours, NETUID, &OURS, &committed).await,
+        Err(ClientError::RevealPending)
+    );
+    fake.advance(sn46_chain::REVEAL_LAG_MAX);
+    assert_eq!(
+        confirm_reveal(&ours, NETUID, &OURS, &committed).await,
+        Err(ClientError::NotRevealed)
+    );
 }
 
 #[tokio::test]
@@ -128,7 +138,7 @@ async fn a_boundary_too_close_refuses_the_commit_instead_of_losing_it() {
     let fake = chain();
     fake.advance(100);
     fake.advance(fake.blocks_to_epoch() - 2);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let refused = commit_for_next_boundary(&ours, NETUID, &row).await;
     assert_eq!(refused, Err(ClientError::TooLateToCommit));
@@ -161,19 +171,19 @@ fn a_round_already_published_is_never_chosen_when_the_chains_drand_lags() {
 async fn a_reveal_is_confirmed_at_its_own_boundary_even_when_asked_an_epoch_late() {
     let fake = chain();
     fake.advance(100);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     fake.advance(fake.blocks_to_epoch());
     fake.advance(fake.blocks_to_epoch()); // asked one epoch late
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
 }
 
 #[tokio::test]
 async fn a_later_commits_reveal_does_not_confirm_an_earlier_one_that_failed() {
     let fake = chain();
     fake.advance(100);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let first = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let failed = commit_for_next_boundary(&ours, NETUID, &first).await.unwrap();
     fake.set_drand_lag(1_000);
@@ -185,8 +195,8 @@ async fn a_later_commits_reveal_does_not_confirm_an_earlier_one_that_failed() {
             .unwrap();
     let later = commit_for_next_boundary(&ours, NETUID, &second).await.unwrap();
     fake.advance(fake.blocks_to_epoch());
-    assert_eq!(confirm_reveal(&ours, NETUID, &later).await, Ok(()));
-    assert_eq!(confirm_reveal(&ours, NETUID, &failed).await, Err(ClientError::NotRevealed));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &later).await.map(drop), Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &failed).await, Err(ClientError::NotRevealed));
 }
 
 #[tokio::test]
@@ -197,7 +207,7 @@ async fn a_finality_lag_never_lets_the_round_be_one_already_published() {
     fake.advance(100);
     fake.set_finality_lag(80);
     fake.advance(fake.blocks_to_epoch() - 25);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     match commit_for_next_boundary(&ours, NETUID, &row).await {
         Err(ClientError::TooLateToCommit) => {}
@@ -276,9 +286,10 @@ impl ChainClient for Crossing {
     async fn revealed_row_at(
         &self,
         n: Netuid,
+        who: &Hotkey,
         b: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
-        self.inner.revealed_row_at(n, b).await
+        self.inner.revealed_row_at(n, who, b).await
     }
     async fn last_update(&self, n: Netuid, u: Uid) -> Result<Block, ClientError> {
         self.inner.last_update(n, u).await
@@ -309,14 +320,13 @@ async fn the_reveal_boundary_comes_from_the_epoch_state_at_inclusion() {
     // the boundary after its inclusion, and confirmed there.
     let fake = chain();
     fake.advance(100);
-    let ours =
-        Crossing { fake: fake.clone(), inner: fake.client(Hotkey::from_public_key([2; 32])) };
+    let ours = Crossing { fake: fake.clone(), inner: fake.client(OURS) };
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     let last = ours.subnet(NETUID).await.unwrap().last_epoch_block;
     assert_eq!(committed.boundary.get(), last.get() + 360, "the boundary after inclusion");
     fake.advance(fake.blocks_to_epoch());
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
 }
 
 #[tokio::test]
@@ -325,7 +335,7 @@ async fn a_reveal_period_other_than_one_epoch_is_refused_before_anything_is_sent
     let fake = chain();
     fake.advance(100);
     fake.set_reveal_period(2);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let refused = commit_for_next_boundary(&ours, NETUID, &row).await;
     assert_eq!(refused, Err(ClientError::UnsupportedRevealPeriod { epochs: 2 }));
@@ -337,14 +347,17 @@ async fn a_deferred_epoch_is_followed_however_late_it_runs() {
     // boundary; the reveal is judged at the epoch that actually ran.
     let fake = chain();
     fake.advance(100);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     fake.defer_next_epoch(6);
     fake.advance(fake.blocks_to_epoch() + 4); // past a 3-block window, before the epoch runs
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Err(ClientError::RevealPending));
+    assert_eq!(
+        confirm_reveal(&ours, NETUID, &OURS, &committed).await,
+        Err(ClientError::RevealPending)
+    );
     fake.advance(3);
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
 }
 
 #[tokio::test]
@@ -353,11 +366,11 @@ async fn a_finality_lag_changes_what_clients_see_not_what_the_epoch_opens() {
     let fake = chain();
     fake.advance(100);
     fake.set_finality_lag(80);
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     fake.advance(fake.blocks_to_epoch() + 85); // the finalized head passes the boundary too
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
 }
 
 #[tokio::test]
@@ -369,9 +382,9 @@ async fn a_tempo_change_seen_at_the_tip_times_the_commit() {
     fake.set_finality_lag(80);
     fake.advance(40);
     fake.set_tempo(300); // from 360: the next epoch is due 60 blocks sooner
-    let ours = fake.client(Hotkey::from_public_key([2; 32]));
+    let ours = fake.client(OURS);
     let row = WeightRow::all_burn(ConsensusMode::Yuma, Uid::new(0));
     let committed = commit_for_next_boundary(&ours, NETUID, &row).await.unwrap();
     fake.advance(fake.blocks_to_epoch() + 85);
-    assert_eq!(confirm_reveal(&ours, NETUID, &committed).await, Ok(()));
+    assert_eq!(confirm_reveal(&ours, NETUID, &OURS, &committed).await.map(drop), Ok(()));
 }

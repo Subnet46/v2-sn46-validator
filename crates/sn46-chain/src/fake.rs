@@ -69,6 +69,11 @@ struct State {
     events: BTreeMap<u64, Vec<Event>>,
     /// The row stored for a hotkey at the end of a block whose reveal opened one of its commits.
     revealed: BTreeMap<(u64, Uid), Vec<(Uid, u16)>>,
+    /// Blocks after its epoch that a boundary's reveals land: 0 as on experiment P's chain (stored
+    /// before the epoch pays), 1 as on the DO localnet (1 Dec: the epoch pays by the old row).
+    reveal_lag: u64,
+    /// Opened commits waiting for their reveal block, as (block, commit).
+    due_reveals: Vec<(u64, Commit)>,
     available: bool,
 }
 
@@ -124,6 +129,8 @@ impl FakeChain {
             emission_per_block: subnet.emission_per_block,
             events: BTreeMap::new(),
             revealed: BTreeMap::new(),
+            reveal_lag: 0,
+            due_reveals: Vec::new(),
             available: true,
         };
         Self { state: Arc::new(Mutex::new(state)) }
@@ -148,6 +155,7 @@ impl FakeChain {
                     run_epoch(&mut s);
                 }
             }
+            apply_due_reveals(&mut s);
         }
     }
 
@@ -205,6 +213,10 @@ impl FakeChain {
     /// `RevealPeriodEpochs`.
     pub fn set_reveal_period(&self, epochs: u64) {
         lock(&self.state).params.reveal_period_epochs = epochs;
+    }
+    /// How many blocks after its epoch a boundary's reveals land.
+    pub fn set_reveal_lag(&self, blocks: u64) {
+        lock(&self.state).reveal_lag = blocks;
     }
     /// How many blocks the finalized head lags the tip.
     pub fn set_finality_lag(&self, blocks: u64) {
@@ -298,12 +310,8 @@ fn run_epoch(s: &mut State) {
             continue;
         }
         if commit.round <= stored_round {
-            s.weights.insert(commit.uid, commit.row.clone());
-            s.revealed.insert((block, commit.uid), commit.row.clone());
-            s.last_update.insert(commit.uid, block);
-            let events = s.events.entry(block).or_default();
-            events.push(Event::Revealed { uid: commit.uid });
-            events.push(Event::WeightsSet { uid: commit.uid });
+            let at = block.saturating_add(s.reveal_lag);
+            s.due_reveals.push((at, commit));
         } else {
             // Not decryptable yet: kept for one more epoch, then cleaned with no event.
             commit.missed = 1;
@@ -311,10 +319,28 @@ fn run_epoch(s: &mut State) {
         }
     }
     s.commits = kept;
-    // The boundary's reveals are stored before it pays (spec 497, experiment P): a row revealed
-    // here is the row this epoch pays by (signer Codex pass 1).
+    // With no lag the boundary's reveals are stored before it pays (experiment P): a row revealed
+    // here is the row this epoch pays by (signer Codex pass 1). With a lag they land later and
+    // this epoch pays by the old row.
+    apply_due_reveals(s);
     pay_pool(s, block);
     s.pending_server_emission = 0;
+}
+
+/// Stores the reveals due at the current block.
+fn apply_due_reveals(s: &mut State) {
+    let block = s.block;
+    let (due, later): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut s.due_reveals).into_iter().partition(|(at, _)| *at <= block);
+    s.due_reveals = later;
+    for (_, commit) in due {
+        s.weights.insert(commit.uid, commit.row.clone());
+        s.revealed.insert((block, commit.uid), commit.row.clone());
+        s.last_update.insert(commit.uid, block);
+        let events = s.events.entry(block).or_default();
+        events.push(Event::Revealed { uid: commit.uid });
+        events.push(Event::WeightsSet { uid: commit.uid });
+    }
 }
 
 impl FakeClient {
@@ -546,14 +572,15 @@ impl ChainClient for FakeClient {
     async fn revealed_row_at(
         &self,
         netuid: Netuid,
+        who: &Hotkey,
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
-        let signer = self.signer;
+        let who = *who;
         self.read(|s| {
             if netuid != s.params.netuid {
                 return Err(ClientError::NoSubnet);
             }
-            let uid = Self::signer_uid(s, &signer)?;
+            let uid = Self::signer_uid(s, &who)?;
             Ok(s.revealed.get(&(block.get(), uid)).cloned())
         })
     }

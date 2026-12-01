@@ -8,7 +8,9 @@
 //! re-store in mode B), the primary is silent: the watchdog writes the burn row itself. It reads
 //! the chain only, never the primary's database.
 
-use sn46_chain::{ChainClient, ClientError, blocks_to_boundary, commit_for_next_boundary};
+use sn46_chain::{
+    ChainClient, ClientError, REVEAL_LAG_MAX, blocks_to_boundary, commit_for_next_boundary,
+};
 use sn46_epoch::view::payout_metagraph;
 use sn46_payout::submit::{SubmitContext, check_before_submit};
 use sn46_types::epoch::WeightRow;
@@ -46,7 +48,13 @@ pub async fn watch<C: ChainClient>(
     let last = chain.last_update(netuid, us).await?;
     let seen = head.get().saturating_sub(last.get());
     let remaining = blocks_to_boundary(head.get(), params.last_epoch_block.get(), params.tempo);
-    let wrote_this_epoch = last >= params.last_epoch_block;
+    // A reveal of an earlier commit landing just after the boundary (the DO localnet reveals one
+    // block late) moves `LastUpdate` too: it is the chain's doing, not the primary's.
+    let late_reveal = params.commit_reveal
+        && last.get() <= params.last_epoch_block.get().saturating_add(REVEAL_LAG_MAX)
+        && chain.revealed_row_at(netuid, ours, last).await?.is_some();
+    // A commit included in the boundary block itself is the primary's too (`>=`).
+    let wrote_this_epoch = last >= params.last_epoch_block && !late_reveal;
     if wrote_this_epoch || remaining > margin(params.tempo) {
         return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
     }

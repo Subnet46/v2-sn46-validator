@@ -47,3 +47,26 @@ async fn in_mode_a_the_watchdog_commits_the_burn_row_and_the_chain_reveals_it() 
     let stored = dog.weights(NETUID, Uid::new(1)).await.unwrap();
     assert_eq!(stored, vec![(Uid::new(0), 65_535)]);
 }
+
+#[tokio::test]
+async fn a_late_reveal_of_an_earlier_commit_does_not_keep_the_watchdog_quiet() {
+    let fake = chain(ConsensusMode::Yuma, true);
+    fake.set_tempo(360);
+    fake.set_reveal_lag(1);
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(1);
+    let ours = Hotkey::from_public_key(VALIDATOR);
+    let primary = fake.client(ours);
+    // The primary commits a real row in this epoch, then dies.
+    let real =
+        WeightRow::for_mode(ConsensusMode::Yuma, vec![(Uid::new(5), 65_535)], (Uid::new(0), 1))
+            .unwrap();
+    sn46_chain::commit_for_next_boundary(&primary, NETUID, &real).await.unwrap();
+    // Its reveal lands one block after the next boundary; nothing else is written.
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(2);
+    fake.advance(fake.blocks_to_epoch() - margin(360));
+    let dog = fake.client(ours);
+    let seen = watch(&dog, NETUID, Uid::new(0), &ours).await.unwrap();
+    assert!(matches!(seen, Watch::Burned { .. }), "{seen:?}");
+}

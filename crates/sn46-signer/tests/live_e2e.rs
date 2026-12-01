@@ -81,6 +81,7 @@ impl Env {
             netuid: self.netuid(),
             burn_uid: Uid::new(0),
             units_per_alpha: 1_000_000,
+            validator: self.hotkey("validator"),
         }
     }
 }

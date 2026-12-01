@@ -429,12 +429,13 @@ impl ChainClient for LiveChain {
     async fn revealed_row_at(
         &self,
         n: Netuid,
+        who: &Hotkey,
         block: Block,
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         use spec497::subtensor_module::events::TimelockedWeightsRevealed;
         let at = self.api.at_block(block.get()).await.map_err(unavailable)?;
         let events = at.events().fetch().await.map_err(unavailable)?;
-        let ours = self.signer.public_key().0;
+        let ours = *who.public_key();
         let mut opened = false;
         for event in events.find::<TimelockedWeightsRevealed>() {
             let event = event.map_err(|_| ClientError::Decode("reveal event"))?;

@@ -46,6 +46,9 @@ impl Localnet {
         Keypair::from_uri(&uri).unwrap()
     }
 
+    pub fn hotkey(&self, name: &str) -> sn46_types::ids::Hotkey {
+        sn46_types::ids::Hotkey::from_public_key(self.keypair(name).public_key().0)
+    }
     pub async fn client(&self, name: &str) -> LiveChain {
         LiveChain::connect(&self.url, self.keypair(name)).await.unwrap()
     }

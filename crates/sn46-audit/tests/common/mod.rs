@@ -208,6 +208,7 @@ pub fn config() -> EpochConfig {
         netuid: NETUID,
         burn_uid: Uid::new(0),
         units_per_alpha: 1_000_000,
+        validator: Hotkey::from_public_key(VALIDATOR),
     }
 }
 
