@@ -376,6 +376,13 @@ impl ChainClient for LiveChain {
         Ok(fetch(&at, api.total_hotkey_alpha(), (account, netuid(n))).await?.0)
     }
 
+    async fn last_update(&self, n: Netuid, uid: Uid) -> Result<Block, ClientError> {
+        let at = self.at().await?;
+        let api = spec497::storage().subtensor_module();
+        let updates = fetch(&at, api.last_update(), (index(n),)).await?;
+        Ok(Block::new(updates.get(usize::from(uid.get())).copied().unwrap_or(0)))
+    }
+
     async fn revealed_row_at(
         &self,
         n: Netuid,

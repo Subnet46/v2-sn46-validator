@@ -9,7 +9,7 @@
 //! - [`settle`]: after the row paid, the credits settled against the claim epoch, rest carried;
 //! - [`primary`]: the loop that does all of it at each boundary.
 //!
-//! The same crate holds the burn-only watchdog; the watchdog role never builds a row.
+//! - [`watchdog`]: the burn-only dead-man submitter, holding our hotkey; it never builds a row.
 #![forbid(unsafe_code)]
 
 #[cfg(all(feature = "dev", not(debug_assertions)))]
@@ -21,6 +21,7 @@ pub mod gate;
 pub mod primary;
 pub mod settle;
 pub mod submit;
+pub mod watchdog;
 
 /// What the primary signer works with.
 #[derive(Debug)]

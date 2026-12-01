@@ -280,6 +280,9 @@ impl ChainClient for Crossing {
     ) -> Result<Option<Vec<(Uid, u16)>>, ClientError> {
         self.inner.revealed_row_at(n, b).await
     }
+    async fn last_update(&self, n: Netuid, u: Uid) -> Result<Block, ClientError> {
+        self.inner.last_update(n, u).await
+    }
     async fn metagraph_at(
         &self,
         n: Netuid,
