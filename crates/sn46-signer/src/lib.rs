@@ -5,6 +5,7 @@
 //!   summary;
 //! - [`audit`]: run the independent auditor as its own process and read its signed verdict;
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
+//! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
 //!
 //! The same crate holds the burn-only watchdog; the watchdog role never builds a row.
 #![forbid(unsafe_code)]
@@ -15,6 +16,7 @@ compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in
 pub mod audit;
 pub mod close;
 pub mod gate;
+pub mod submit;
 
 /// What the primary signer works with.
 #[derive(Debug)]
