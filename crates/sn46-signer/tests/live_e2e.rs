@@ -4,7 +4,8 @@
 //!
 //! Runs only with `SN46_E2E_CHAIN_URL` (one of our test chains), `SN46_E2E_STATE` (the state file
 //! `campaigns/signer-20261201/do-subnet-setup.py` writes) and `SN46_LEDGER_TEST_URL`; otherwise
-//! SKIPPED. It takes several real epochs.
+//! SKIPPED. It takes several real epochs. The chain URL must name a local host or one of the
+//! comma-separated hosts in `SN46_E2E_TEST_CHAINS` (a remote test chain is named only there).
 #![allow(clippy::unwrap_used, clippy::disallowed_macros)]
 
 #[path = "../../sn46-audit/tests/common/mod.rs"]
@@ -36,7 +37,7 @@ use sn46_types::units::{Amount, TokenCounts, Tokens, Units};
 use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
 
-const TEST_CHAINS: [&str; 3] = ["127.0.0.1", "localhost", "127.0.0.1"];
+const LOCAL_CHAINS: [&str; 2] = ["127.0.0.1", "localhost"];
 
 struct Env {
     url: String,
@@ -50,7 +51,9 @@ fn env(test: &str) -> Option<Env> {
         eprintln!("SKIPPED {test}: SN46_E2E_CHAIN_URL and SN46_E2E_STATE are not set");
         return None;
     };
-    assert!(TEST_CHAINS.iter().any(|h| url.contains(h)), "our test chains only");
+    let extra = std::env::var("SN46_E2E_TEST_CHAINS").unwrap_or_default();
+    let mut hosts = LOCAL_CHAINS.into_iter().chain(extra.split(',').map(str::trim));
+    assert!(hosts.any(|h| !h.is_empty() && url.contains(h)), "our test chains only");
     let state = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     Some(Env { url, state })
 }
