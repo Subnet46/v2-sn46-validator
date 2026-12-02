@@ -5,9 +5,11 @@
 //! 1. reads the signer's stored summary and checks the signer's signature and the hash;
 //! 2. gathers the close's facts itself (ledger rows inside the recorded watermarks, carried
 //!    balances, rate cards, the chain at the epoch block);
-//! 3. runs the payout core's `audit` on the stored summary (every sum, standing, weight and the row
-//!    recomputed), and rebuilds the summary from the gathered facts and compares the bytes, so a
-//!    changed ledger row inside the watermarks shows;
+//! 3. recomputes every settlement's owed inside the watermarks from its rate card, provider and
+//!    speed step (cost-plus, ADR 0003 addendum), then runs the payout core's `audit` on the stored
+//!    summary (every sum, standing, weight and the row recomputed), and rebuilds the summary from
+//!    the gathered facts and compares the bytes, so a changed ledger row inside the watermarks
+//!    shows;
 //! 4. signs `ok` or `fail` with the reason and inserts the verdict.
 //!
 //! The signer sends the audited row only after an `ok` signed by the auditor's key.
@@ -18,6 +20,7 @@ compile_error!("the dev feature (--force-fail) is refused in release and canary 
 
 use sn46_chain::ChainClient;
 use sn46_epoch::close::{EpochConfig, gather};
+use sn46_epoch::inputs::owed_mismatch;
 use sn46_epoch::store::{Store, Verdict};
 use sn46_epoch::view::paying_boundary;
 use sn46_epoch::{EpochError, key_of};
@@ -96,6 +99,15 @@ pub async fn audit_epoch<C: ChainClient>(
         && let Err(why) = verify_previous(store, chain, config, previous).await?
     {
         return Ok(Outcome::fail("previous settlement", why));
+    }
+    if let Some(bad) = owed_mismatch(&facts.work, &facts.rates) {
+        let detail = format!(
+            "settlement {} of the epoch is owed {} where its card pays {:?}",
+            bad.index,
+            bad.recorded.units().get(),
+            bad.recomputed.map(|o| o.units().get())
+        );
+        return Ok(Outcome::fail("owed", detail));
     }
     let context = facts.context();
     if let Err(e) = audit(&summary, &context) {
