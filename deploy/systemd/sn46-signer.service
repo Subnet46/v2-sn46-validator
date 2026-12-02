@@ -11,6 +11,9 @@ User=sn46
 ExecStart=@BINDIR@/sn46-signer /etc/sn46/signer.toml --role primary
 Restart=always
 RestartSec=5
+# 2: bad arguments, 78: a config, key or hotkey to fix (the journal says which); a restart
+# cannot help, so the unit stops until `systemctl restart` after the fix.
+RestartPreventExitStatus=2 78
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
