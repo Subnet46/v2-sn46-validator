@@ -241,6 +241,7 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     probe_ledger(&store).await;
     let chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
+    sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
     let signer = Signer { ledger, store, chain, config, key, auditor: auditor_key, hotkey };
     let mut primary = Primary::new(signer, auditor, faults, log.clone());
     let mut outages = 0u32;
@@ -271,6 +272,7 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     let ours = Hotkey::from_public_key(pair.public_key().0);
     let mut chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &ours, &config.validator).await?;
+    sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &ours).await?;
     let mut outages = 0u32;
     loop {
         let looked = watch(&chain, config.netuid, config.burn_uid, &ours).await;

@@ -68,9 +68,15 @@ pub async fn watch<C: ChainClient>(
     }
     let burn = WeightRow::all_burn(params.mode, burn_uid);
     let metagraph = payout_metagraph(&graph).map_err(|_| ClientError::Decode("metagraph"))?;
-    let context = SubmitContext { submitter: us, mode: params.mode, metagraph: &metagraph };
+    let context = SubmitContext {
+        submitter: us,
+        submitter_is_owner_hotkey: graph.is_owner_hotkey(ours),
+        mode: params.mode,
+        metagraph: &metagraph,
+    };
     if check_before_submit(&burn, &context).is_err() {
-        // A burn UID that is ours or not the owner's: burning there would pay someone.
+        // A burn UID not the owner's, or ours while we are not the owner hotkey: burning there
+        // would pay someone.
         return Err(ClientError::Decode("the burn row is refused by the P8 checks"));
     }
     if params.commit_reveal {

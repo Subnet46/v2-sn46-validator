@@ -23,13 +23,14 @@ use sn46_types::ids::{Hotkey, Uid};
 struct InProcess {
     store: Store,
     chain: FakeClient,
+    config: sn46_epoch::close::EpochConfig,
 }
 
 impl Auditor for InProcess {
     async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
         let signer = signer_key().public_key();
         let mut outcome =
-            audit_epoch(&self.store, &self.chain, &config(), key, &signer).await.unwrap();
+            audit_epoch(&self.store, &self.chain, &self.config, key, &signer).await.unwrap();
         if force_fail {
             outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
         }
@@ -42,18 +43,27 @@ impl Auditor for InProcess {
 }
 
 fn primary(db: &TestDb, fake: &FakeChain, faults: Faults) -> Primary<FakeClient, InProcess> {
+    primary_with(db, fake, faults, config())
+}
+
+fn primary_with(
+    db: &TestDb,
+    fake: &FakeChain,
+    faults: Faults,
+    config: sn46_epoch::close::EpochConfig,
+) -> Primary<FakeClient, InProcess> {
     let client = fake.client(Hotkey::from_public_key(VALIDATOR));
     let signer = Signer {
         ledger: db.val_ledger.clone(),
         store: db.store.clone(),
         chain: client.clone(),
-        config: config(),
+        config,
         key: signer_key(),
         auditor: auditor_key().public_key(),
         hotkey: Hotkey::from_public_key(VALIDATOR),
     };
     let (log, _writer) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-    let auditor = InProcess { store: db.audit_store.clone(), chain: client };
+    let auditor = InProcess { store: db.audit_store.clone(), chain: client, config };
     Primary::new(signer, auditor, faults, log)
 }
 
@@ -266,7 +276,7 @@ async fn a_close_whose_audit_process_failed_is_still_settled_and_later_closes_go
     let client = fake.client(Hotkey::from_public_key(VALIDATOR));
     let flaky = Flaky {
         down: std::sync::atomic::AtomicBool::new(true),
-        inner: InProcess { store: db.audit_store.clone(), chain: client },
+        inner: InProcess { store: db.audit_store.clone(), chain: client, config: config() },
     };
     let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
     let mut p = Primary::new(base.signer, flaky, Faults::default(), log);
@@ -409,5 +419,40 @@ async fn a_row_other_than_the_summarys_pays_nothing_toward_its_claims() {
     let line = *p.last_settlement().unwrap().lines.first().unwrap();
     assert_eq!(line.credited.get(), 0, "not our row: nothing credited, the claim carries");
     assert_eq!(line.carried.balance_after.units().get(), 1_000);
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hotkey_validator_burns_on_its_own_uid_and_pays_the_miner() {
+    // SN46 (2 Dec): our validator hotkey is the subnet owner hotkey, the burn UID its own. The
+    // real row and the burn row both go out; the chain keeps the self-weight and burns it, and the
+    // burn share is credited to nobody.
+    let Some(db) = TestDb::new("the_owner_hotkey_validator_burns").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = Hotkey::from_public_key(VALIDATOR);
+    fake.set_owner_hotkey(Some(ours));
+    let config = sn46_epoch::close::EpochConfig { burn_uid: Uid::new(1), ..config() };
+    let mut p = primary_with(&db, &fake, Faults::default(), config);
+    p.tick().await.unwrap();
+    let client = fake.client(ours);
+    assert_eq!(client.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(1), 65_535)]);
+    db.settle(1, &[(1, 1_000), (2, 1_200)]).await;
+    next_epoch(&mut p, &fake).await;
+    let row = client.weights(NETUID, Uid::new(1)).await.unwrap();
+    assert!(row.iter().any(|(u, w)| *u == Uid::new(5) && *w > 0), "the real row landed: {row:?}");
+    assert!(row.iter().any(|(u, w)| *u == Uid::new(1) && *w > 0), "its burn on us: {row:?}");
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let line = *p.last_settlement().unwrap().lines.first().unwrap();
+    let (at, _, incentive) = paid(&fake).await;
+    let emitted = client.miner_emission_at(NETUID, at).await.unwrap().unwrap();
+    assert!(emitted[1] > 0, "the chain kept the owner's self-weight");
+    assert_eq!(client.hotkey_alpha_at(NETUID, &ours, at).await.unwrap(), 0, "and burned it");
+    let units = |rao: u64| sn46_payout::chain::value(rao, config.units_per_alpha);
+    assert_eq!(line.credited, units(incentive));
+    assert_eq!(line.carried.claim.units().get(), 2_200);
+    fake.advance(6);
+    p.tick().await.unwrap();
+    assert_eq!(client.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(1), 65_535)]);
     db.finish().await;
 }

@@ -7,7 +7,7 @@ mod common;
 
 use common::{NETUID, VALIDATOR, chain};
 use sn46_chain::ClientError;
-use sn46_signer::start::{StartError, check_hotkey};
+use sn46_signer::start::{StartError, check_burn_uid, check_hotkey};
 use sn46_types::epoch::ConsensusMode;
 use sn46_types::ids::{Hotkey, Netuid, Uid};
 
@@ -50,4 +50,20 @@ async fn a_chain_out_of_reach_is_retried_later() {
     let down = check_hotkey(&client, NETUID, &ours, &ours).await.unwrap_err();
     assert_eq!(down, StartError::Chain(ClientError::Unavailable));
     assert!(down.passes());
+}
+
+#[tokio::test]
+async fn the_burn_uid_is_checked_at_start_and_may_be_ours_only_as_the_owner_hotkey() {
+    // SN46 (2 Dec): the validator hotkey is the subnet owner hotkey, and its UID the burn UID.
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = Hotkey::from_public_key(VALIDATOR);
+    let client = fake.client(ours);
+    assert_eq!(check_burn_uid(&client, NETUID, Uid::new(0), &ours).await, Ok(()));
+    let mine = check_burn_uid(&client, NETUID, Uid::new(1), &ours).await.unwrap_err();
+    assert!(matches!(mine, StartError::BurnUid { uid: 1, .. }), "{mine}");
+    assert!(!mine.passes(), "exit 78: the operator's to fix");
+    let miner = check_burn_uid(&client, NETUID, Uid::new(5), &ours).await.unwrap_err();
+    assert!(matches!(miner, StartError::BurnUid { uid: 5, .. }), "a miner's UID pays the miner");
+    fake.set_owner_hotkey(Some(ours));
+    assert_eq!(check_burn_uid(&client, NETUID, Uid::new(1), &ours).await, Ok(()));
 }

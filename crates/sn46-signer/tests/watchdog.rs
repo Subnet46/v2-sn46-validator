@@ -166,3 +166,25 @@ fn real_row() -> WeightRow {
 fn real_row_in(mode: ConsensusMode) -> WeightRow {
     WeightRow::for_mode(mode, vec![(Uid::new(5), 65_535)], (Uid::new(0), 1)).unwrap()
 }
+
+#[tokio::test]
+async fn the_owner_hotkey_watchdog_burns_on_its_own_uid() {
+    // SN46: the validator is the subnet owner hotkey and the burn UID is its own (v1 burns with
+    // `Weights[46][238] = [(238, 65535)]`); the chain keeps that self-weight and burns it.
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = Hotkey::from_public_key(VALIDATOR);
+    fake.set_owner_hotkey(Some(ours));
+    let dog = fake.client(ours);
+    let burn_uid = Uid::new(1);
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(fake.blocks_to_epoch() - margin(40));
+    assert!(matches!(watch(&dog, NETUID, burn_uid, &ours).await.unwrap(), Watch::Burned { .. }));
+    assert_eq!(dog.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(1), 65_535)]);
+    // Not the owner hotkey: the same burn UID is refused, nothing written.
+    let other = chain(ConsensusMode::Null, false);
+    let dog = other.client(ours);
+    other.advance(other.blocks_to_epoch());
+    other.advance(other.blocks_to_epoch() - margin(40));
+    assert!(watch(&dog, NETUID, burn_uid, &ours).await.is_err());
+    assert!(dog.weights(NETUID, Uid::new(1)).await.unwrap().is_empty());
+}
