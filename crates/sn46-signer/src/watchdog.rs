@@ -4,12 +4,18 @@
 //! builder and the watchdog has no database role, so a stolen or buggy watchdog can at worst burn.
 //!
 //! Dead-man rule: when the epoch is nearly over (fewer than `margin` blocks to its boundary) and
-//! our hotkey has written nothing since the epoch began (no commit in mode A, no row and no burn
-//! re-store in mode B), the primary is silent: the watchdog writes the burn row itself. It reads
-//! the chain only, never the primary's database.
+//! our hotkey has written nothing since the previous epoch began (no commit in mode A, no row and
+//! no burn re-store in mode B), the primary is silent: the watchdog writes the burn row itself. It
+//! reads the chain only, never the primary's database.
+//!
+//! Two epochs, not one: at short tempos (10 on the DO localnet) the primary in mode A closes only
+//! every other boundary, because a close waits for the previous one's reveal to settle, so one
+//! epoch without a write is its normal cadence. The cost is the bound: a dead primary is replaced
+//! within [`dead_man_bound_blocks`] blocks of its last write.
 
 use sn46_chain::{
-    ChainClient, ClientError, REVEAL_LAG_MAX, blocks_to_boundary, commit_for_next_boundary,
+    ChainClient, ClientError, REVEAL_LAG_MAX, SubnetParams, blocks_to_boundary,
+    commit_for_next_boundary,
 };
 use sn46_epoch::view::payout_metagraph;
 use sn46_payout::submit::{SubmitContext, check_before_submit};
@@ -25,10 +31,18 @@ pub fn margin(tempo: u16) -> u64 {
     DEAD_MAN_MARGIN_BLOCKS.min(u64::from(tempo) / 2).max(1)
 }
 
+/// The most blocks from the primary's last own write to the watchdog's burn row: the rest of that
+/// epoch, the next one (the primary may skip it), and the one after up to its margin. Three epochs
+/// of `tempo + 1` blocks (subtensor runs an epoch every `tempo + 1` blocks); 33 blocks, about 7
+/// minutes, at tempo 10; in mode A the burn row is revealed at the boundary that follows.
+pub fn dead_man_bound_blocks(tempo: u16) -> u64 {
+    u64::from(tempo).saturating_add(1).saturating_mul(3)
+}
+
 /// What one look at the chain decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watch {
-    /// The primary wrote this epoch, or the epoch is not yet near its end.
+    /// The primary wrote this epoch or the one before, or the epoch is not yet near its end.
     Quiet { head: Block, primary_seen_blocks_ago: u64 },
     /// The primary was silent: the burn row was written (set, or committed in mode A).
     Burned { head: Block },
@@ -48,14 +62,8 @@ pub async fn watch<C: ChainClient>(
     let last = chain.last_update(netuid, us).await?;
     let seen = head.get().saturating_sub(last.get());
     let remaining = blocks_to_boundary(head.get(), params.last_epoch_block.get(), params.tempo);
-    // A reveal of an earlier commit landing just after the boundary (the DO localnet reveals one
-    // block late) moves `LastUpdate` too: it is the chain's doing, not the primary's.
-    let late_reveal = params.commit_reveal
-        && last.get() <= params.last_epoch_block.get().saturating_add(REVEAL_LAG_MAX)
-        && chain.revealed_row_at(netuid, ours, last).await?.is_some();
-    // A commit included in the boundary block itself is the primary's too (`>=`).
-    let wrote_this_epoch = last >= params.last_epoch_block && !late_reveal;
-    if wrote_this_epoch || remaining > margin(params.tempo) {
+    let near_end = remaining <= margin(params.tempo);
+    if !near_end || primary_alive(chain, netuid, ours, &params, last).await? {
         return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
     }
     let burn = WeightRow::all_burn(params.mode, burn_uid);
@@ -72,4 +80,31 @@ pub async fn watch<C: ChainClient>(
     }
     debug_assert!(burn.entries().is_empty(), "the watchdog writes nothing but burn");
     Ok(Watch::Burned { head })
+}
+
+/// Whether our hotkey's last write (`last`, its `LastUpdate`) is the primary's, in this epoch or
+/// the one before. A reveal is the chain's doing: it stands for a commit made in the epoch before
+/// the one it landed in (the DO localnet reveals one block after the boundary), so a reveal in this
+/// epoch keeps the primary alive and one in the previous epoch does not.
+async fn primary_alive<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    ours: &Hotkey,
+    params: &SubnetParams,
+    last: Block,
+) -> Result<bool, ClientError> {
+    let this_epoch = params.last_epoch_block.get();
+    // A commit included in the boundary block itself is the primary's too (`>=`).
+    if last.get() >= this_epoch {
+        return Ok(true);
+    }
+    let before = Block::new(this_epoch.saturating_sub(1));
+    let previous = chain.last_epoch_at(netuid, before).await?.get();
+    if last.get() < previous {
+        return Ok(false);
+    }
+    let late_reveal = params.commit_reveal
+        && last.get() <= previous.saturating_add(REVEAL_LAG_MAX)
+        && chain.revealed_row_at(netuid, ours, last).await?.is_some();
+    Ok(!late_reveal)
 }
