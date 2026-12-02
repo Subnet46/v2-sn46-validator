@@ -1,0 +1,17 @@
+# /etc/sn46/signer.toml: the primary signer's deployment file (`sn46-signer <file> --role primary`).
+# The watchdog reads a copy of it as /etc/sn46/watchdog.toml, on its own machine (it reads no
+# database, but the fields are the same). Keys live in their own files, readable by `sn46` only.
+ledger_url = "postgres://sn46_validator@<ledger host>:5432/sn46"
+chain_url = "wss://entrypoint-finney.opentensor.ai:443"
+network = "finney"                   # finney | test | local
+netuid = 46
+burn_uid = 0
+units_per_alpha = 1000000000
+validator_hotkey = "<ss58 of the validator hotkey>"
+signer_public_key = "<64 hex: ed25519 key that signs summaries>"
+auditor_public_key = "<64 hex: ed25519 key that signs verdicts>"
+key_file = "/etc/sn46/signer.key"          # this process's ed25519 seed, 64 hex
+hotkey_uri_file = "/etc/sn46/hotkey.uri"   # the validator hotkey's secret URI
+audit_bin = "/usr/local/bin/sn46-audit"     # the auditor the signer runs
+audit_config = "/etc/sn46/audit.toml"       # the auditor's own deployment file
+chain_checks = "strict"
