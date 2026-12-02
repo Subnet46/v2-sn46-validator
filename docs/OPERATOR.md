@@ -54,12 +54,11 @@ Each key lives in its own file in `/etc/sn46`, owned by `sn46`, mode `0600`. No 
 from a config file or printed.
 
 ```sh
-cd /etc/sn46
-sudo sn46-signer --new-key signer.key     # prints the public key: signer_public_key
-sudo sn46-signer --new-key auditor.key    # prints the public key: auditor_public_key
-sudo install -o sn46 -g sn46 -m 600 /dev/null hotkey.uri
-sudoedit hotkey.uri                       # the validator hotkey's secret, see below
-sudo chown sn46:sn46 signer.key auditor.key
+sudo sn46-signer --new-key /etc/sn46/signer.key    # prints the public key: signer_public_key
+sudo sn46-signer --new-key /etc/sn46/auditor.key   # prints the public key: auditor_public_key
+sudo install -o sn46 -g sn46 -m 600 /dev/null /etc/sn46/hotkey.uri
+sudoedit /etc/sn46/hotkey.uri                      # the validator hotkey's secret, see below
+sudo chown sn46:sn46 /etc/sn46/signer.key /etc/sn46/auditor.key
 ```
 
 - `signer.key` signs the epoch summaries; `auditor.key` signs the audit verdicts. Each is a fresh
@@ -74,10 +73,11 @@ sudo chown sn46:sn46 signer.key auditor.key
 Write the two deployment files from the examples, readable by `sn46` and not by other users:
 
 ```sh
-cd /etc/sn46
-sudo cp signer.example.toml signer.toml && sudo cp audit.example.toml audit.toml
-sudo chown root:sn46 signer.toml audit.toml && sudo chmod 640 signer.toml audit.toml
-sudoedit signer.toml audit.toml
+sudo cp /etc/sn46/signer.example.toml /etc/sn46/signer.toml
+sudo cp /etc/sn46/audit.example.toml /etc/sn46/audit.toml
+sudo chown root:sn46 /etc/sn46/signer.toml /etc/sn46/audit.toml
+sudo chmod 640 /etc/sn46/signer.toml /etc/sn46/audit.toml
+sudoedit /etc/sn46/signer.toml /etc/sn46/audit.toml
 ```
 
 Both files have the same fields; `audit.toml` leaves out the last four of the table. An unknown
@@ -139,7 +139,7 @@ There is no automatic update yet. To update, run the installer again, with `SN46
 release from <https://github.com/Subnet46/v2-sn46-validator/releases> (or nothing for the latest):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | SN46_VERSION=v0.1.2 sh -s -- --system
+curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | SN46_VERSION=v0.1.4 sh -s -- --system
 sudo systemctl restart sn46-signer      # the installer names each running unit to restart
 ```
 
