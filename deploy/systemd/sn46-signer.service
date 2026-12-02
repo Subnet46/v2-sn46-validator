@@ -1,0 +1,20 @@
+# The primary signer: closes, audits, submits and settles every epoch. install.sh puts it in
+# /etc/systemd/system and never enables it: `systemctl enable --now sn46-signer` once
+# /etc/sn46/signer.toml and its keys are in place. Runs as the `sn46` system user.
+[Unit]
+Description=SN46 validator signer (primary)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=sn46
+ExecStart=@BINDIR@/sn46-signer /etc/sn46/signer.toml --role primary
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
