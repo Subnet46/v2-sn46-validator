@@ -124,7 +124,9 @@ async fn every_cost_plus_settlement_is_recomputed_from_cost_and_speed() {
         (Provider::DeepInfra, Some(SpeedStep::OneAndAHalf), 1_680_000),
         (Provider::Engy, Some(SpeedStep::One), 690_000),
     ];
-    assert_eq!(audit_cost_plus("cost_plus_honest", &honest).await, Some(Ok(())));
+    // `None`: no database (SN46_LEDGER_TEST_URL unset), skipped like the other database tests.
+    let Some(verdict) = audit_cost_plus("cost_plus_honest", &honest).await else { return };
+    assert_eq!(verdict, Ok(()));
     let mut wrong = honest;
     wrong[2].2 = 720_000; // Engy at the fastest step's bonus, recorded at 1.0
     assert_eq!(audit_cost_plus("cost_plus_wrong", &wrong).await, Some(Err("owed")));
