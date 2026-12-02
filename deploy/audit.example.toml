@@ -1,0 +1,13 @@
+# /etc/sn46/audit.toml: the auditor's deployment file, run by the signer as
+# `sn46-audit <file> <epoch key>`. Same fields as signer.toml; key_file is the auditor's own seed.
+ledger_url = "postgres://sn46_audit@<ledger host>:5432/sn46"
+chain_url = "wss://entrypoint-finney.opentensor.ai:443"
+network = "finney"
+netuid = 46
+burn_uid = 0
+units_per_alpha = 1000000000
+validator_hotkey = "<ss58 of the validator hotkey>"
+signer_public_key = "<64 hex: ed25519 key that signs summaries>"
+auditor_public_key = "<64 hex: ed25519 key that signs verdicts>"
+key_file = "/etc/sn46/auditor.key"         # the auditor's ed25519 seed, 64 hex
+chain_checks = "strict"

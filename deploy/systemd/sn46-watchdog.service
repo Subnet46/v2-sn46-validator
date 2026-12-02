@@ -1,0 +1,20 @@
+# The watchdog: on a second machine, with a copy of the hotkey, it writes the burn row when the
+# primary is silent near the end of an epoch. Never enabled by install.sh: `systemctl enable --now
+# sn46-watchdog` on that machine once /etc/sn46/watchdog.toml is in place. Runs as `sn46`.
+[Unit]
+Description=SN46 validator watchdog (second submitter)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=sn46
+ExecStart=@BINDIR@/sn46-signer /etc/sn46/watchdog.toml --role watchdog
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
