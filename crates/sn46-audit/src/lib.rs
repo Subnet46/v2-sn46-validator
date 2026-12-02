@@ -22,14 +22,13 @@ use sn46_chain::ChainClient;
 use sn46_epoch::close::{EpochConfig, gather};
 use sn46_epoch::inputs::owed_mismatch;
 use sn46_epoch::store::{Store, Verdict};
-use sn46_epoch::view::paying_boundary;
+use sn46_epoch::view::{credits_at, paying_boundary};
 use sn46_epoch::{EpochError, key_of};
 use sn46_hop::crypto::{SigningKey, ed25519_valid};
 use sn46_hop::signed::{open_summary, summary_hash};
 use sn46_payout::chain::value;
 use sn46_payout::summary::{audit, build_summary};
 use sn46_types::epoch::EpochSummary;
-use sn46_types::ids::Block;
 use sn46_types::trust::PublicKey;
 use sn46_types::units::Units;
 
@@ -128,9 +127,10 @@ pub async fn audit_epoch<C: ChainClient>(
     Ok(Outcome::Ok { lines })
 }
 
-/// The previous epoch's payout lines, recomputed from its summary and what the chain credited at
-/// the boundary that paid it: the carried balances this close starts from are checked, not taken
-/// from the signer (signer Codex pass 1). `Err` with the reason when they do not hold.
+/// The previous epoch's payout lines, recomputed from its summary and what the epoch that paid it
+/// credited (`credits_at`: the row's share, never a stake change): the carried balances this close
+/// starts from are checked, not taken from the signer (signer Codex pass 1). `Err` with the reason
+/// when they do not hold.
 async fn verify_previous<C: ChainClient>(
     store: &Store,
     chain: &C,
@@ -152,22 +152,14 @@ async fn verify_previous<C: ChainClient>(
     else {
         return Ok(Err("the previous epoch has not been paid".into()));
     };
-    let before = Block::new(paid_at.get().saturating_sub(1));
-    let mut lines: Vec<_> = summary.miners.iter().collect();
-    lines.sort_unstable_by_key(|line| line.hotkey);
-    for (line, (hash, row)) in lines.into_iter().zip(&rows) {
+    let credits = credits_at(chain, config.netuid, &config.validator, &summary, paid_at).await?;
+    let mut lines: Vec<_> = summary.miners.iter().zip(&credits).collect();
+    lines.sort_unstable_by_key(|(line, _)| line.hotkey);
+    for ((line, (_, credit)), (hash, row)) in lines.into_iter().zip(&rows) {
         if *hash != stored.hash || row.hotkey != line.hotkey || row.claim != line.claim {
             return Ok(Err("a payout line does not match its summary line".into()));
         }
-        let after = chain
-            .hotkey_alpha_at(config.netuid, &line.hotkey, paid_at)
-            .await
-            .map_err(EpochError::from)?;
-        let earlier = chain
-            .hotkey_alpha_at(config.netuid, &line.hotkey, before)
-            .await
-            .map_err(EpochError::from)?;
-        let credited = value(after.saturating_sub(earlier), summary.pool.units_per_alpha());
+        let credited = value(credit.get(), summary.pool.units_per_alpha());
         let applied = credited.min(line.claim.units());
         let owed_after = line.claim.units().checked_sub(applied).unwrap_or(Units::ZERO);
         let kept = row.carried.units().checked_add(row.dust_written_off.units());

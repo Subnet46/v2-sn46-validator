@@ -6,7 +6,7 @@
 #[path = "../../sn46-audit/tests/common/mod.rs"]
 mod common;
 
-use common::{NETUID, TestDb, VALIDATOR, auditor_key, chain, config, signer_key};
+use common::{MINER, NETUID, TestDb, VALIDATOR, auditor_key, chain, config, signer_key};
 use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict};
 use sn46_chain::ChainClient;
 use sn46_chain::fake::{FakeChain, FakeClient};
@@ -345,4 +345,69 @@ async fn a_restart_whose_recovery_fails_still_puts_the_burn_row_back() {
     fake.advance(6);
     assert!(p.tick().await.is_err(), "recovery failed");
     assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+}
+
+/// The epoch block that paid the last settled row and the miner's alpha change across it.
+async fn paid(fake: &FakeChain) -> (sn46_types::ids::Block, u64, u64) {
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let at = ours.subnet(NETUID).await.unwrap().last_epoch_block;
+    let before = sn46_types::ids::Block::new(at.get() - 1);
+    let miner = Hotkey::from_public_key(MINER);
+    let delta = ours.hotkey_alpha_at(NETUID, &miner, at).await.unwrap()
+        - ours.hotkey_alpha_at(NETUID, &miner, before).await.unwrap();
+    let incentive = ours.miner_emission_at(NETUID, at).await.unwrap().unwrap()[5];
+    (at, delta, incentive)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staked_miner_is_credited_its_row_share_not_its_stake_dividend() {
+    // Issue 14: under Null every staked UID earns stake dividends; a miner that keeps its alpha
+    // staked sees its `TotalHotkeyAlpha` rise by more than the row paid it. Only the row counts.
+    let Some(db) = TestDb::new("a_staked_miner_is_credited_its_row_share").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    fake.set_stake(Uid::new(5), 3_000_000);
+    fake.set_dividend_per_epoch(5_000_000_000);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000), (2, 1_200)]).await;
+    next_epoch(&mut p, &fake).await;
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let line = *p.last_settlement().unwrap().lines.first().unwrap();
+    let (_, delta, incentive) = paid(&fake).await;
+    assert!(delta > incentive + 1_000_000_000, "the alpha change holds the dividend: {delta}");
+    let units = |rao: u64| sn46_payout::chain::value(rao, config().units_per_alpha);
+    assert_eq!(line.credited, units(incentive), "credited is the row's share");
+    assert!(units(delta).get() > 2_200 * 2, "the old reading would have credited the dividend");
+    let step = 40_000_000 / 65_535;
+    assert!(line.carried.balance_after.units().get() < step, "{line:?}");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_other_than_the_summarys_pays_nothing_toward_its_claims() {
+    let Some(db) = TestDb::new("a_row_other_than_the_summarys").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    next_epoch(&mut p, &fake).await;
+    // Our hotkey stores another row before the boundary (a second writer of our key): it pays the
+    // miner, but it is not the audited summary's row.
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let other = sn46_types::epoch::WeightRow::for_mode(
+        ConsensusMode::Null,
+        vec![(Uid::new(5), 65_535)],
+        (Uid::new(0), 1),
+    )
+    .unwrap();
+    ours.set_weights(NETUID, &other).await.unwrap();
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let (_, delta, incentive) = paid(&fake).await;
+    assert!(incentive > 0 && delta == incentive, "the other row paid the miner");
+    let line = *p.last_settlement().unwrap().lines.first().unwrap();
+    assert_eq!(line.credited.get(), 0, "not our row: nothing credited, the claim carries");
+    assert_eq!(line.carried.balance_after.units().get(), 1_000);
+    db.finish().await;
 }
