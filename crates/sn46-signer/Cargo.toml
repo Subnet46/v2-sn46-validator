@@ -23,8 +23,8 @@ sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f
 # Summary hashing and signing (ed25519 on aws-lc-rs, ADR 0020).
 sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "5f90db9b4a12c7ad43a33981660633cd4f7c241c" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "dae6e2f8b39383c4144d4b7a3d3cba2e6c6f80bf" }
-sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "8e29033f8b6028d11401c8679f1ee031b5597f4a" }
-sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "6006c4df42c5b5185b7c90c58767d1d40a6007b7" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "ecbb7675d800c9dc05df6b71b7545919477d310e" }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "c8003c7f31b1b3f1131cb8a0fad73cc20ac717e0" }
 # The auditor's verdict check (`verdict_is_ok`): the signer runs the auditor as its own process.
 sn46-audit = { path = "../sn46-audit" }
 # The ledger's epoch watermark (the advisory lock, C2).
