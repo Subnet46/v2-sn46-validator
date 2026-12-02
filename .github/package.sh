@@ -12,6 +12,7 @@ trap 'rm -rf "$stage"' EXIT
 
 mkdir "$stage/$pkg"
 cp "$bin_dir/sn46-signer" "$bin_dir/sn46-audit" README.md "$stage/$pkg/"
+cp -R docs "$stage/$pkg/docs"
 cp -R deploy "$stage/$pkg/deploy"
 printf '%s\n' "$version" >"$stage/$pkg/VERSION"
 find "$stage/$pkg" -type f -exec chmod 644 {} +

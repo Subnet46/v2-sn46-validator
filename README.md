@@ -9,38 +9,19 @@ the row is the burn row.
   near the end of an epoch.
 - `sn46-audit`: the independent auditor; the signer runs it once per epoch.
 
-## Install
+## Install and run
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | sh -s -- --system
 ```
 
-With `--system` it puts the binaries in `/usr/local/bin`, the systemd units (`sn46-signer`,
-`sn46-watchdog`) in `/etc/systemd/system` and the example configs in `/etc/sn46/*.example.toml`,
-using sudo. It never enables or starts a unit and never writes a real config. Without `--system` it
-installs into `~/.local/bin` and `~/.local/share/sn46`. Linux, x86_64 or aarch64; the download is
-checked against the release's `SHA256SUMS`. `SN46_VERSION=v0.1.0` picks a release; running it again
-upgrades and tells you which running units to restart.
+Linux, x86_64 or aarch64, with systemd. `--system` installs the binaries in `/usr/local/bin`, creates
+the `sn46` user, `/etc/sn46` with example configs, and the `sn46-signer` and `sn46-watchdog` units;
+it enables nothing. Without `--system` it installs into `~/.local/bin` and `~/.local/share/sn46`.
 
-## Run
-
-1. A system user: `sudo useradd --system --no-create-home sn46`.
-2. Keys, each in its own file under `/etc/sn46`, owned by `sn46`, mode 600: the validator hotkey's
-   secret URI (`hotkey.uri`), the signer's ed25519 seed (`signer.key`) and the auditor's
-   (`auditor.key`), 64 hex each.
-3. Configs: copy `signer.example.toml` to `signer.toml` and `audit.example.toml` to `audit.toml`
-   and fill them in (ledger URL, chain, netuid, your hotkey, the two public keys).
-4. Start: `sudo systemctl enable --now sn46-signer`; logs with `journalctl -u sn46-signer`.
-5. Watchdog, on a second machine: the same install, copies of `signer.toml` (as `watchdog.toml`)
-   and `hotkey.uri`, then `sudo systemctl enable --now sn46-watchdog`. It reads no database.
-
-## Configuration
-
-One TOML deployment file per process (`deploy/signer.example.toml` lists every field):
-`ledger_url`, `chain_url`, `network` (`finney`, `test` or `local`), `netuid`, `burn_uid`,
-`units_per_alpha`, `validator_hotkey`, `signer_public_key`, `auditor_public_key`, `key_file`, and
-for the signer `hotkey_uri_file`, `audit_bin`, `audit_config`. Keys are never read from the config
-itself, only from the files it names, and never printed.
+**[docs/OPERATOR.md](docs/OPERATOR.md)** has the rest: what you need (a hotkey with a validator
+permit on SN46, a host, ledger access from us), keys, every config field, starting, logs and health,
+updating (re-run the installer with `SN46_VERSION`), and the watchdog.
 
 ## Build from source
 
