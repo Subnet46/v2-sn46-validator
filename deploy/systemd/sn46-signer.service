@@ -18,6 +18,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# /var/lib/sn46, owned by sn46: the one place the process may write (the system is read-only).
+StateDirectory=sn46
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target

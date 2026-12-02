@@ -5,7 +5,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --system    # /usr/local/bin, systemd units, /etc/sn46
 #
-# --system also puts the systemd units in /etc/systemd/system and the example configs in
+# --system also creates the `sn46` system user the units run as, makes /etc/sn46 (root:sn46,
+# 0750), puts the systemd units in /etc/systemd/system and the example configs in
 # /etc/sn46/*.example.toml; it never enables or starts a unit and never touches a real config.
 # SN46_VERSION=v0.1.0 picks a release (default: the latest). SN46_BIN_DIR overrides where the
 # binary goes. SN46_RELEASES points at another copy of the releases page (file:// for tests).
@@ -24,7 +25,8 @@ usage() {
 	cat <<'EOF'
 usage: install.sh [--system]
   installs sn46-signer and sn46-audit into ~/.local/bin, the units and example configs into
-  ~/.local/share/sn46 (--system: /usr/local/bin, /etc/systemd/system, /etc/sn46, with sudo)
+  ~/.local/share/sn46 (--system: /usr/local/bin, /etc/systemd/system, /etc/sn46 and the sn46
+  system user, with sudo)
   SN46_VERSION=vX.Y.Z  a given release instead of the latest
   SN46_BIN_DIR=<dir>   another install directory
 EOF
@@ -124,6 +126,21 @@ for b in "$tmp/$pkg"/sn46-*; do
 	[ "$changed" = 0 ] || bins_changed=1
 done
 
+# The user the units run as, and the config directory only it (and root) can read.
+if [ "$system" = 1 ]; then
+	if id sn46 >/dev/null 2>&1; then
+		say "unchanged  user sn46"
+	else
+		has useradd || die "useradd is required to create the sn46 user"
+		nologin=$(command -v nologin || echo /usr/sbin/nologin)
+		$sudo useradd --system --no-create-home --home-dir /var/lib/sn46 --shell "$nologin" sn46
+		say "created    user sn46"
+	fi
+	$sudo mkdir -p /etc/sn46
+	$sudo chown root:sn46 /etc/sn46
+	$sudo chmod 750 /etc/sn46
+fi
+
 # Units name the binaries where this run put them.
 units_changed=0
 for unit in "$tmp/$pkg"/deploy/systemd/*; do
@@ -158,9 +175,8 @@ if [ "$system" = 1 ]; then
 			fi
 		done
 	fi
-	id sn46 >/dev/null 2>&1 || say "next: sudo useradd --system --no-create-home sn46"
-	say "next: write /etc/sn46/signer.toml from signer.example.toml, then"
-	say "      sudo systemctl enable --now sn46-signer (README)"
+	say "next: the keys and /etc/sn46/signer.toml and audit.toml from the examples, then"
+	say "      sudo systemctl enable --now sn46-signer (docs/OPERATOR.md)"
 else
 	say "units and example configs are in $share; for a service install: --system"
 fi
