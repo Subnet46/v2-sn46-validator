@@ -1,7 +1,8 @@
 //! The primary signer's loop, one `tick` every few seconds:
 //!
 //! 1. after a start, recover: a stored summary not yet settled is rebuilt and waits for its
-//!    settlement, and the burn row is put back first (nothing is known about what was sent);
+//!    settlement. Mode B keeps its row when the chain shows we set it in the epoch that pays it
+//!    (`sent_row_stands`); anything else owes the burn row first;
 //! 2. a row waiting for its payment is settled at the boundary that actually paid it, against what
 //!    the chain credited there; it is kept until its payout lines are stored;
 //! 3. at a boundary, close the epoch that ended, have it audited, and keep the plan; any failure of
@@ -16,7 +17,7 @@ use sn46_epoch::view::{paying_boundary, payout_metagraph};
 use sn46_epoch::{epoch_between, key_of};
 use sn46_log::events::EpochEvent;
 use sn46_log::sink::Logger;
-use sn46_payout::submit::{SubmitContext, check_before_submit};
+use sn46_payout::submit::{SubmitContext, check_before_submit, read_back};
 use sn46_payout::summary::{Settlement, Standing};
 use sn46_types::epoch::{EpochSummary, WeightRow};
 use sn46_types::ids::{Block, EpochId, Hotkey, Uid, UnixMillis};
@@ -148,13 +149,36 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         settled.and(closed).and(sent)
     }
 
-    /// After a start: the latest summary, if stored but not settled, waits for its settlement;
-    /// and the burn row goes first, since nothing is known about what was last sent.
+    /// After a start: the latest summary, if stored but not settled, waits for its settlement.
+    /// The burn row goes first unless, in mode B, that summary's row still stands as sent.
     async fn recover(&mut self, commit_reveal: bool) -> Result<(), SignerError> {
         self.adopt_unsettled().await?;
-        self.burn_due = !commit_reveal;
+        let stands = !commit_reveal && self.sent_row_stands().await?;
+        self.burn_due = !commit_reveal && !stands;
         self.burn_commit_due = commit_reveal;
         Ok(())
+    }
+
+    /// Mode B, at a start: whether the row of the summary waiting for its payment is on chain as
+    /// we set it in the epoch that pays it. The record of the send is durable without a file: the
+    /// summary, stored and signed before any send, fixes the row (rebuilt, its hash checked), and
+    /// the chain's `LastUpdate` for our UID is the block it landed at. Kept only when that block
+    /// is after the claim epoch's boundary, no boundary has run since (it has not paid yet), and
+    /// `Weights` equal the row; a row left from an earlier epoch or a burn, or a boundary passed
+    /// while we were down, owes the burn row as before.
+    async fn sent_row_stands(&self) -> Result<bool, SignerError> {
+        let Some(sent) = &self.sent else { return Ok(false) };
+        let netuid = self.signer.config.netuid;
+        let claim_end = sent.closed.summary.claim_epoch.end();
+        if self.signer.chain.subnet(netuid).await?.last_epoch_block != claim_end {
+            return Ok(false);
+        }
+        let us = self.our_uid().await?;
+        if self.signer.chain.last_update(netuid, us).await? <= claim_end {
+            return Ok(false);
+        }
+        let stored = self.signer.chain.weights(netuid, us).await?;
+        Ok(read_back(&sent.closed.row, &stored).is_ok())
     }
 
     /// The latest stored summary, when nonempty, unsettled and held neither as sent nor as
