@@ -1,5 +1,6 @@
 //! `sn46-signer <deployment file> --role primary [--force-fail] [--corrupt-readback]`
 //! `sn46-signer <deployment file> --role watchdog`
+//! `sn46-signer --new-key <file> | --public-key <file>`
 //! `sn46-signer --help | --version`
 //!
 //! Exit codes: 0 for `--help` and `--version`, 2 for bad arguments, 78 (`EX_CONFIG`) for what the
@@ -34,10 +35,15 @@ use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
 
 const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog
+       sn46-signer --new-key <file> | --public-key <file>
        sn46-signer --help | --version
   primary   closes, audits, submits and settles every epoch (/etc/sn46/signer.toml)
   watchdog  on a second machine, writes the burn row when the primary is silent
             (/etc/sn46/watchdog.toml)
+  --new-key     writes a fresh ed25519 seed (64 hex, mode 0600, never over an existing file)
+                for key_file and prints its public key
+  --public-key  prints the public key of the seed in <file> (signer_public_key,
+                auditor_public_key)
   The deployment file's fields are in signer.example.toml; docs/OPERATOR.md has the rest.
   dev builds only: --force-fail, --corrupt-readback";
 /// The release tag this binary was built for (`SN46_VERSION` at build time), else `dev`.
@@ -70,6 +76,44 @@ fn now() -> UnixMillis {
 
 fn complain(line: &str) {
     let _ = writeln!(std::io::stderr(), "sn46-signer: {line}");
+}
+
+/// `--new-key <file>` and `--public-key <file>`: the ed25519 seeds the deployment file names, and
+/// the public keys it lists. Only the public key is printed.
+fn key_command(args: &[String]) -> Option<ExitCode> {
+    let [flag, path] = args else { return None };
+    let made = match flag.as_str() {
+        "--new-key" => new_key(path),
+        "--public-key" => signing_key(path).map_err(|e| e.text),
+        _ => return None,
+    };
+    Some(match made {
+        Ok(key) => {
+            let _ =
+                writeln!(std::io::stdout(), "{}", sn46_epoch::deploy::to_hex(&key.public_key()));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            complain(&e);
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// A fresh seed in a new file only its owner can read.
+fn new_key(path: &str) -> Result<SigningKey, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let seed = sn46_hop::crypto::random_32().map_err(|_| "no randomness from the system")?;
+    let key = SigningKey::from_seed(&seed).map_err(|_| "the new key does not load")?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{path}: {e}"))?;
+    let hex = sn46_epoch::deploy::to_hex(&seed);
+    writeln!(file, "{hex}").and_then(|()| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
+    Ok(key)
 }
 
 /// Why the process stopped, and with which exit status.
@@ -149,6 +193,9 @@ async fn main() -> ExitCode {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         let _ = writeln!(std::io::stdout(), "sn46-signer {VERSION}");
         return ExitCode::SUCCESS;
+    }
+    if let Some(done) = key_command(&args) {
+        return done;
     }
     let role = args.windows(2).find(|w| w.first().is_some_and(|a| a == "--role"));
     let (Some(file), Some(role)) = (args.first(), role.and_then(|w| w.get(1))) else {
