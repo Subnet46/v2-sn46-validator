@@ -67,3 +67,15 @@ async fn the_burn_uid_is_checked_at_start_and_may_be_ours_only_as_the_owner_hotk
     fake.set_owner_hotkey(Some(ours));
     assert_eq!(check_burn_uid(&client, NETUID, Uid::new(1), &ours).await, Ok(()));
 }
+
+#[test]
+fn a_lost_connection_counts_as_an_outage_wherever_the_read_failed() {
+    // A stuck head is `Unavailable` (sn46-chain's head watch); inside an epoch read (the paying
+    // boundary, the credits) it comes wrapped, and must still get the connection made anew.
+    use sn46_signer::SignerError;
+    let lost = ClientError::Unavailable;
+    assert!(SignerError::Chain(lost.clone()).is_outage());
+    assert!(SignerError::Epoch(sn46_epoch::EpochError::Chain(lost)).is_outage());
+    assert!(!SignerError::Chain(ClientError::NoNeuron).is_outage());
+    assert!(!SignerError::Ledger("down".into()).is_outage());
+}

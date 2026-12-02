@@ -60,11 +60,6 @@ const WATCH: Duration = Duration::from_secs(6);
 /// Chain outages in a row after which the node connection is made anew.
 const RECONNECT_AFTER: u32 = 5;
 
-/// Whether a tick failed for the chain connection.
-fn is_outage(e: &sn46_signer::SignerError) -> bool {
-    matches!(e, sn46_signer::SignerError::Chain(sn46_chain::ClientError::Unavailable))
-}
-
 /// Between two ticks.
 const TICK: Duration = Duration::from_secs(2);
 
@@ -249,7 +244,7 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
         if let Err(e) = primary.tick().await {
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             log.log(now(), &EpochEvent::ChainUnavailable { detail });
-            outages = if is_outage(&e) { outages.saturating_add(1) } else { 0 };
+            outages = if e.is_outage() { outages.saturating_add(1) } else { 0 };
         } else {
             outages = 0;
         }

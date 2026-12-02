@@ -59,6 +59,20 @@ pub enum SignerError {
     Settle(#[from] sn46_payout::summary::SettleError),
 }
 
+impl SignerError {
+    /// Whether it is the node connection that failed, wherever the read was made (directly, or
+    /// inside an epoch read such as the paying boundary or the credits). A stuck finalized head is
+    /// one (`sn46_chain::HEAD_STALL_LIMIT`): counted here, it gets the connection made anew within
+    /// a couple of minutes, never an epoch later.
+    pub const fn is_outage(&self) -> bool {
+        matches!(
+            self,
+            Self::Chain(sn46_chain::ClientError::Unavailable)
+                | Self::Epoch(sn46_epoch::EpochError::Chain(sn46_chain::ClientError::Unavailable))
+        )
+    }
+}
+
 impl From<sn46_ledger::LedgerError> for SignerError {
     fn from(e: sn46_ledger::LedgerError) -> Self {
         Self::Ledger(e.to_string())
