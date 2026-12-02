@@ -113,8 +113,10 @@ impl Auditor for InProcess {
 
 fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecord {
     let charge = |u| Amount::new(Units::new(u));
+    // The test card pays one unit per prompt token, so `owed` prompt tokens are owed `owed`
+    // units: the auditor recomputes every settlement's owed from its card.
     let tokens =
-        Tokens::new(TokenCounts { prompt: 100, cached: 0, completion: 10, reasoning: 0 }).unwrap();
+        Tokens::new(TokenCounts { prompt: owed, cached: 0, completion: 0, reasoning: 0 }).unwrap();
     SettlementRecord::new(SettlementFields {
         request: RequestId::from_random(request),
         caller: Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
@@ -140,6 +142,7 @@ fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecor
         ttft_ms: 300,
         tokens_per_sec: 80,
         hedge: HedgeRole::None,
+        speed: None,
         recovered: false,
         at: UnixMillis::new(common::NOW),
     })

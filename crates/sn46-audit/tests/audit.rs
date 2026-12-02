@@ -111,3 +111,63 @@ async fn a_carried_balance_the_credits_do_not_leave_fails_the_next_audit() {
     assert!(matches!(outcome, Outcome::Fail { why: "previous settlement", .. }), "{outcome:?}");
     db.finish().await;
 }
+
+/// Cost-plus (ADR 0003 addendum): the auditor recomputes each settlement's owed from its card's
+/// cost for the provider and the bonus for the speed step. An honest close passes; one settlement
+/// paid at the wrong step, still under the card's ceiling, fails with "owed".
+#[tokio::test(flavor = "multi_thread")]
+async fn every_cost_plus_settlement_is_recomputed_from_cost_and_speed() {
+    use sn46_types::ids::Provider;
+    use sn46_types::routing::SpeedStep;
+    let honest = [
+        (Provider::DeepInfra, None, 1_540_000),
+        (Provider::DeepInfra, Some(SpeedStep::OneAndAHalf), 1_680_000),
+        (Provider::Engy, Some(SpeedStep::One), 690_000),
+    ];
+    assert_eq!(audit_cost_plus("cost_plus_honest", &honest).await, Some(Ok(())));
+    let mut wrong = honest;
+    wrong[2].2 = 720_000; // Engy at the fastest step's bonus, recorded at 1.0
+    assert_eq!(audit_cost_plus("cost_plus_wrong", &wrong).await, Some(Err("owed")));
+}
+
+/// Settles 1_000-prompt-token answers at (provider, speed, owed) on a cost-plus card with the
+/// launch costs of DeepInfra and Engy, closes the epoch and audits it. `None` without a database.
+async fn audit_cost_plus(
+    name: &str,
+    work: &[(sn46_types::ids::Provider, Option<sn46_types::routing::SpeedStep>, u64)],
+) -> Option<Result<(), &'static str>> {
+    use sn46_types::ids::{RateVersion, UnixMillis};
+    use sn46_types::record::{Seq, SettlementFields, SettlementRecord};
+    use sn46_types::units::{Amount, Units};
+    let db = TestDb::new(name).await?;
+    let card = "version = 2\nmodel = \"deepseek-ai/DeepSeek-V4.1-Flash-1017\"\n\
+        price = { prompt = 3000, cached = 54, completion = 12000 }\nbonus_min = 10\n\
+        bonus_max = 20\n[provider_costs]\ndeepinfra = { prompt = 1400, cached = 40, completion = \
+        4200 }\nengy = { prompt = 600, cached = 60, completion = 2400 }\n";
+    db.sql(&format!("INSERT INTO ledger.rate_cards VALUES (2, convert_to('{card}', 'UTF8'), 0)"))
+        .await
+        .unwrap();
+    let batch: Vec<_> = work
+        .iter()
+        .enumerate()
+        .map(|(i, &(provider, speed, owed))| {
+            let base = *common::record(i as u128 + 1, 1_000).fields();
+            let owed = Amount::new(Units::new(owed));
+            let rate_version = RateVersion::new(2);
+            let f = SettlementFields { provider, speed, rate_version, owed, ..base };
+            (Seq::new(i as u64 + 1), SettlementRecord::new(f).unwrap())
+        })
+        .collect();
+    db.ledger.settle_batch(&batch, UnixMillis::new(common::NOW)).await.unwrap();
+    let fake = chain(ConsensusMode::Null, false);
+    fake.advance(fake.blocks_to_epoch());
+    let stored = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
+    let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
+    let signer = signer_key().public_key();
+    let outcome = audit_epoch(&db.audit_store, &client, &config(), stored.key, &signer).await;
+    db.finish().await;
+    match outcome.unwrap() {
+        Outcome::Ok { .. } => Some(Ok(())),
+        Outcome::Fail { why, .. } => Some(Err(why)),
+    }
+}

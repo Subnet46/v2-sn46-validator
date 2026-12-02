@@ -38,7 +38,7 @@ pub const MINER: [u8; 32] = [7; 32];
 pub const RATES: &str = r#"version = 1
 model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 price = { prompt = 3300, cached = 66, completion = 13200 }
-payout = { prompt = 3000, cached = 60, completion = 12000 }
+payout = { prompt = 1, cached = 0, completion = 0 }
 "#;
 
 pub struct TestDb {
@@ -129,11 +129,13 @@ impl TestDb {
     }
 }
 
-/// A miner's completed answer: 100 prompt and 10 output tokens, `owed` units owed to UID 5.
+/// A miner's completed answer of `owed` prompt tokens, `owed` units owed to UID 5.
 pub fn record(request: u128, owed: u64) -> SettlementRecord {
     let charge = |u| Amount::new(Units::new(u));
+    // The test card pays one unit per prompt token, so `owed` prompt tokens are owed `owed`
+    // units: the auditor recomputes every settlement's owed from its card.
     let tokens =
-        Tokens::new(TokenCounts { prompt: 100, cached: 0, completion: 10, reasoning: 0 }).unwrap();
+        Tokens::new(TokenCounts { prompt: owed, cached: 0, completion: 0, reasoning: 0 }).unwrap();
     SettlementRecord::new(SettlementFields {
         request: RequestId::from_random(request),
         caller: Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
@@ -159,6 +161,7 @@ pub fn record(request: u128, owed: u64) -> SettlementRecord {
         ttft_ms: 300,
         tokens_per_sec: 80,
         hedge: HedgeRole::None,
+        speed: None,
         recovered: false,
         at: UnixMillis::new(NOW),
     })
