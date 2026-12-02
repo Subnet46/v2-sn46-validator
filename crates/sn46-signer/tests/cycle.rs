@@ -177,6 +177,58 @@ async fn a_restarted_primary_settles_the_epoch_its_predecessor_left_unsettled() 
     db.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_restart_between_the_row_and_its_payout_keeps_the_row_and_pays_the_miner() {
+    let Some(db) = TestDb::new("mode_b_restart_keeps_the_row").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let mut first = primary(&db, &fake, Faults::default());
+    first.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000), (2, 1_200)]).await;
+    next_epoch(&mut first, &fake).await; // closed, audited, the real row set and read back
+    let row = ours.weights(NETUID, Uid::new(1)).await.unwrap();
+    assert!(row.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0), "{row:?}");
+    let key = sn46_epoch::key_of(&first_summary_epoch(&db).await).unwrap();
+    drop(first); // killed before the boundary that pays the row
+    let mut second = primary(&db, &fake, Faults::default());
+    second.tick().await.unwrap();
+    fake.advance(6); // past the weights rate limit: a burn owed would be written now
+    second.tick().await.unwrap();
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), row, "the real row stays");
+    fake.advance(fake.blocks_to_epoch());
+    second.tick().await.unwrap();
+    assert!(db.store.settled(key).await.unwrap());
+    let line = *second.last_settlement().unwrap().lines.first().unwrap();
+    assert_eq!(line.carried.claim.units().get(), 2_200);
+    let step = 40_000_000 / 65_535;
+    assert!(line.credited.get() > 2_200 - step, "the miner was paid for the epoch: {line:?}");
+    // After the payout the burn row goes back, as without a restart.
+    fake.advance(6);
+    second.tick().await.unwrap();
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_restart_after_the_boundary_burns_the_row_left_from_the_epoch_before() {
+    let Some(db) = TestDb::new("mode_b_restart_after_boundary").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let mut first = primary(&db, &fake, Faults::default());
+    first.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    next_epoch(&mut first, &fake).await;
+    drop(first);
+    // The boundary that pays the row passes while no signer runs: the row must not pay again.
+    fake.advance(fake.blocks_to_epoch());
+    let mut second = primary(&db, &fake, Faults::default());
+    second.tick().await.unwrap();
+    fake.advance(6);
+    second.tick().await.unwrap();
+    assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(0), 65_535)]);
+    db.finish().await;
+}
+
 async fn first_summary_epoch(db: &TestDb) -> sn46_types::ids::EpochId {
     let latest = db.store.summary_before(i64::MAX).await.unwrap().unwrap();
     sn46_types::epoch::EpochSummary::parse(&latest.bytes).unwrap().claim_epoch
