@@ -7,7 +7,8 @@
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
 //! - [`settle`]: after the row paid, the credits settled against the claim epoch, rest carried;
-//! - [`primary`]: the loop that does all of it at each boundary.
+//! - [`primary`]: the loop that does all of it at each boundary;
+//! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet).
 //!
 //! - [`watchdog`]: the burn-only dead-man submitter, holding our hotkey; it never builds a row.
 #![forbid(unsafe_code)]
@@ -20,6 +21,7 @@ pub mod close;
 pub mod gate;
 pub mod primary;
 pub mod settle;
+pub mod start;
 pub mod submit;
 pub mod watchdog;
 

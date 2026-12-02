@@ -1,6 +1,7 @@
 //! `sn46-audit <deployment file> <epoch key> [--force-fail]`: audits one epoch's summary and
 //! writes the signed verdict. Exit 0 when a verdict was written (ok or fail), 1 when none could
-//! be, 2 on bad arguments. The signer runs it after storing a summary.
+//! be, 2 on bad arguments. The signer runs it after storing a summary; an operator runs it only
+//! for `--help` and `--version`.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -15,7 +16,16 @@ use sn46_log::events::AuditEvent;
 use sn46_log::sink::Logger;
 use sn46_types::ids::{Block, EpochId, UnixMillis};
 
-const USAGE: &str = "usage: sn46-audit <deployment file> <epoch key> [--force-fail (dev)]";
+const USAGE: &str = "usage: sn46-audit <deployment file> <epoch key>
+       sn46-audit --help | --version
+  Audits one epoch's summary and writes the signed verdict. sn46-signer runs it once per epoch
+  with its audit_config (/etc/sn46/audit.toml); there is no need to run it by hand.
+  dev builds only: --force-fail";
+/// The release tag this binary was built for (`SN46_VERSION` at build time), else `dev`.
+const VERSION: &str = match option_env!("SN46_VERSION") {
+    Some(v) => v,
+    None => "dev",
+};
 
 fn now() -> UnixMillis {
     let since =
@@ -35,6 +45,14 @@ fn read_only_keypair() -> Option<subxt_signer::sr25519::Keypair> {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        let _ = writeln!(std::io::stdout(), "{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        let _ = writeln!(std::io::stdout(), "sn46-audit {VERSION}");
+        return ExitCode::SUCCESS;
+    }
     let (Some(file), Some(key)) = (args.first(), args.get(1).and_then(|k| k.parse::<i64>().ok()))
     else {
         complain(USAGE);
