@@ -118,6 +118,7 @@ fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecor
     let tokens =
         Tokens::new(TokenCounts { prompt: owed, cached: 0, completion: 0, reasoning: 0 }).unwrap();
     SettlementRecord::new(SettlementFields {
+        expected_cached: 0,
         request: RequestId::from_random(request),
         caller: Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
         held: charge(2_000),
