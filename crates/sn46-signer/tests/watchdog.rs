@@ -113,7 +113,9 @@ async fn a_dead_primary_gets_the_burn_row_within_the_bound_at_tempo_10() {
     fake.advance(fake.blocks_to_epoch() + 2);
     let ours = Hotkey::from_public_key(VALIDATOR);
     fake.client(ours).set_weights(NETUID, &real_row_in(ConsensusMode::Null)).await.unwrap();
-    first_burn_within_the_bound(&fake, TEMPO).await;
+    // Mode B: the real row pays at the next boundary once, never at a second (release review
+    // P1-1): the primary re-stores burn after every boundary, so one silent epoch is a dead one.
+    first_burn_within_the_bound(&fake, TEMPO, 1).await;
     let burn = WeightRow::all_burn(ConsensusMode::Null, Uid::new(0));
     assert_eq!(fake.client(ours).weights(NETUID, Uid::new(1)).await.unwrap(), burn.stored());
 }
@@ -128,7 +130,7 @@ async fn a_dead_primary_gets_the_burn_row_within_the_bound_in_mode_a() {
     fake.advance(fake.blocks_to_epoch() + 2);
     let ours = Hotkey::from_public_key(VALIDATOR);
     sn46_chain::commit_for_next_boundary(&fake.client(ours), NETUID, &real_row()).await.unwrap();
-    first_burn_within_the_bound(&fake, 360).await;
+    first_burn_within_the_bound(&fake, 360, 2).await;
     fake.advance(fake.blocks_to_epoch() + 1);
     let stored = fake.client(ours).weights(NETUID, Uid::new(1)).await.unwrap();
     assert_eq!(stored, vec![(Uid::new(0), 65_535)]);
@@ -137,8 +139,12 @@ async fn a_dead_primary_gets_the_burn_row_within_the_bound_in_mode_a() {
 const TEMPO: u16 = 10;
 
 /// Walks block by block from the primary's last write (now) to the watchdog's burn, and checks
-/// it came after two boundaries and within the bound.
-async fn first_burn_within_the_bound(fake: &sn46_chain::fake::FakeChain, tempo: u16) {
+/// it came after exactly `boundaries_before` boundaries and within the bound.
+async fn first_burn_within_the_bound(
+    fake: &sn46_chain::fake::FakeChain,
+    tempo: u16,
+    boundaries_before: u32,
+) {
     let ours = Hotkey::from_public_key(VALIDATOR);
     let dog = fake.client(ours);
     let last_write = dog.tip().await.unwrap().block.get();
@@ -148,7 +154,7 @@ async fn first_burn_within_the_bound(fake: &sn46_chain::fake::FakeChain, tempo: 
         if let Watch::Burned { head } = seen {
             let silent = head.get() - last_write;
             assert!(silent <= dead_man_bound_blocks(tempo), "burned {silent} blocks after");
-            assert!(boundaries >= 2, "burned after {boundaries} boundaries ({silent} blocks)");
+            assert_eq!(boundaries, boundaries_before, "burned after {silent} blocks");
             return;
         }
         fake.advance(1);

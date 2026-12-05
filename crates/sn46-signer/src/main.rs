@@ -320,14 +320,27 @@ async fn connect_chain(
 ) -> Result<LiveChain, Stop> {
     let checks = deploy.chain_checks().map_err(|e| Stop::config(e.to_string()))?;
     log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
-    let url = &deploy.chain_url;
-    LiveChain::connect_with(url, pair, checks).await.map_err(|e| match e {
+    let stop = |url: &str, e: sn46_chain::ClientError| match e {
         sn46_chain::ClientError::Unavailable => Stop::later(format!("chain: no answer from {url}")),
         sn46_chain::ClientError::RuntimeMismatch { .. } => Stop::config(format!(
             "chain {url}: {e}; install the release made for it (re-run the installer)"
         )),
         _ => Stop::config(format!("chain {url}: {e}")),
-    })
+    };
+    let url = &deploy.chain_url;
+    let chain = LiveChain::connect_with(url, pair, checks).await.map_err(|e| stop(url, e))?;
+    let Some(archive) = &deploy.archive_url else { return Ok(chain) };
+    // The archive serves old blocks only: without it the main node still serves everything the
+    // safety burn and the watchdog need, so its outage is logged, never fatal (Codex pass 2).
+    let fallback = LiveChain::connect_with(url, hotkey_pair(deploy)?, checks);
+    match chain.with_archive(archive).await {
+        Ok(chain) => Ok(chain),
+        Err(e) => {
+            let detail = sn46_log::Detail::from_untrusted(&format!("archive {archive}: {e}"));
+            log.log(now(), &sn46_log::events::EpochEvent::ChainUnavailable { detail });
+            fallback.await.map_err(|e| stop(url, e))
+        }
+    }
 }
 
 /// Our hotkey on the subnet, checked once before the first tick: never a write with a hotkey the

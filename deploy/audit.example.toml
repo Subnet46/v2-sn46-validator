@@ -2,6 +2,8 @@
 # `sn46-audit <file> <epoch key>`. Same fields as signer.toml; key_file is the auditor's own seed.
 ledger_url = "postgres://sn46_audit@<ledger host>:5432/sn46"
 chain_url = "wss://entrypoint-finney.opentensor.ai:443"
+# Reads older than ~128 blocks (a restart, a late settlement): the entrypoint prunes after ~256.
+archive_url = "wss://archive.chain.opentensor.ai:443"
 network = "finney"
 netuid = 46
 burn_uid = 238                       # the subnet owner hotkey's UID: on SN46 our validator's own

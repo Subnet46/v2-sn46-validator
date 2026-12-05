@@ -3,6 +3,8 @@
 # database, but the fields are the same). Keys live in their own files, readable by `sn46` only.
 ledger_url = "postgres://sn46_validator@<ledger host>:5432/sn46"
 chain_url = "wss://entrypoint-finney.opentensor.ai:443"
+# Reads older than ~128 blocks (a restart, a late settlement): the entrypoint prunes after ~256.
+archive_url = "wss://archive.chain.opentensor.ai:443"
 network = "finney"                   # finney | test | local
 netuid = 46
 burn_uid = 238                       # the subnet owner hotkey's UID: on SN46 our validator's own

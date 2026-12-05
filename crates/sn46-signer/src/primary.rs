@@ -12,7 +12,9 @@
 
 use std::sync::Arc;
 
-use sn46_chain::{ChainClient, ClientError, Committed, Refusal, commit_for_next_boundary};
+use sn46_chain::{
+    ChainClient, ClientError, Committed, Landed, Metagraph, Refusal, commit_for_next_boundary,
+};
 use sn46_epoch::view::{paying_boundary, payout_metagraph};
 use sn46_epoch::{epoch_between, key_of};
 use sn46_log::events::EpochEvent;
@@ -66,6 +68,37 @@ pub struct Primary<C, A> {
     burn_due: bool,
     /// Mode A: the burn row must be committed (a close or audit failed).
     burn_commit_due: bool,
+    /// The close owed for the epoch that ended at the last boundary, `(previous boundary, that
+    /// boundary, tried)`: retried within the epoch until it stores (release review P1-2).
+    close_due: Option<(Block, Block, bool)>,
+    /// The metagraph read once per tick (a full read is ~30 s on the finney entrypoint).
+    graph: std::sync::Mutex<Option<Metagraph>>,
+}
+
+/// The longest settlement a tick waits for: a hung database or node must not hold the loop.
+const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+/// The longest close and audit a tick waits for.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `future`, or a `Ledger` error naming `what` once `limit` has passed.
+async fn bounded<T>(
+    limit: std::time::Duration,
+    what: &'static str,
+    future: impl std::future::Future<Output = Result<T, SignerError>>,
+) -> Result<T, SignerError> {
+    tokio::time::timeout(limit, future)
+        .await
+        .unwrap_or_else(|_| Err(SignerError::Ledger(format!("{what} timed out"))))
+}
+
+/// What a write of unknown outcome left on chain.
+enum Outcome {
+    /// `LastUpdate` did not move: nothing landed.
+    Nothing,
+    /// The row sent is stored, written at this block.
+    Row(Block),
+    /// Something else, or the chain could not be read: assume the worst.
+    Unknown,
 }
 
 /// The burn writes owed, `(set, commit)`, under the chain's current commit-reveal setting: one
@@ -99,6 +132,8 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
             previous: None,
             burn_due: false,
             burn_commit_due: false,
+            close_due: None,
+            graph: std::sync::Mutex::new(None),
         }
     }
 
@@ -109,6 +144,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
 
     /// One step. Safe to call often; returns the first error after doing all it could.
     pub async fn tick(&mut self) -> Result<(), SignerError> {
+        *self.graph.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let netuid = self.signer.config.netuid;
         let params = self.signer.chain.subnet(netuid).await?;
         if !self.recovered {
@@ -121,32 +157,71 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
             }
             self.recovered = true;
         }
-        let settled = self.settle_due().await;
         let epoch = params.last_epoch_block;
-        let mut closed = Ok(());
+        if matches!(self.last_epoch, Some(seen) if epoch > seen) {
+            // Mode B: the burn row goes back before anything slow (settling, the close and its
+            // audit), so the last real row does not pay again meanwhile.
+            self.burn_due |= !params.commit_reveal;
+            let _ = self.write_owed_burn(params.commit_reveal).await;
+        }
+        let settled = bounded(SETTLE_LIMIT, "settlement", self.settle_due()).await;
         match self.last_epoch {
             None => self.last_epoch = Some(epoch),
             Some(seen) if epoch > seen => {
                 self.last_epoch = Some(epoch);
-                self.burn_due |= !params.commit_reveal;
                 self.park_unsent();
-                // Mode B: the burn row goes back before the slow close and audit, so the last
-                // real row does not pay again meanwhile.
-                let _ = self.write_owed_burn(params.commit_reveal).await;
-                closed = self.close_and_plan(seen, epoch).await;
-                if closed.is_err() {
-                    // A summary stored before the failure is taken up for settlement.
-                    let _ = self.adopt_unsettled().await;
-                    // Fail closed: a stored close stays planned as burn (to be settled), and the
-                    // burn row goes (signer Codex pass 1).
-                    self.burn_due |= !params.commit_reveal;
-                    self.burn_commit_due |= params.commit_reveal;
-                }
+                self.close_due = Some((seen, epoch, false));
             }
             Some(_) => {}
         }
+        let closed = self.close_if_due(epoch, params.commit_reveal).await;
         let sent = self.within_epoch(params.commit_reveal).await;
         settled.and(closed).and(sent)
+    }
+
+    /// The close owed for this epoch, tried at its boundary and again every tick until it is
+    /// stored: a passing failure (the previous row not yet settled, a node or database blip) no
+    /// longer costs the miners the epoch. Closing is idempotent (the watermark is recorded once
+    /// per epoch and the summary's hash checked). Fail closed on the first failure.
+    async fn close_if_due(&mut self, epoch: Block, commit_reveal: bool) -> Result<(), SignerError> {
+        let Some((seen, end, tried)) = self.close_due else { return Ok(()) };
+        if end != epoch {
+            // A later boundary: the next close claims this epoch's work from the watermark.
+            self.close_due = None;
+            return Ok(());
+        }
+        let closed = bounded(CLOSE_LIMIT, "close", self.close_and_plan(seen, end)).await;
+        if closed.is_ok() {
+            self.close_due = None;
+            return closed;
+        }
+        // A summary stored before the failure is taken up for settlement.
+        let _ = self.adopt_unsettled().await;
+        let stored = self.sent.as_ref().is_some_and(|s| s.closed.summary.claim_epoch.end() == end);
+        if self.planned.is_some() || stored {
+            self.close_due = None;
+        } else {
+            self.close_due = Some((seen, end, true));
+        }
+        if !tried {
+            // Fail closed: a stored close stays planned as burn (to be settled), and the burn row
+            // goes (signer Codex pass 1).
+            self.burn_due |= !commit_reveal;
+            self.burn_commit_due |= commit_reveal;
+        }
+        closed
+    }
+
+    /// The metagraph at the chain's head, read once per tick.
+    async fn graph(&self) -> Result<Metagraph, SignerError> {
+        if let Some(graph) =
+            self.graph.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        {
+            return Ok(graph);
+        }
+        let graph = self.signer.chain.metagraph(self.signer.config.netuid).await?;
+        *self.graph.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(graph.clone());
+        Ok(graph)
     }
 
     /// After a start: the latest summary, if stored but not settled, waits for its settlement.
@@ -277,7 +352,10 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
     async fn plan_now(&self, planned: &Planned) -> Result<Plan, SignerError> {
         let netuid = self.signer.config.netuid;
         let params = self.signer.chain.subnet(netuid).await?;
-        let graph = self.signer.chain.metagraph(netuid).await?;
+        // Read afresh, not from the tick's cache: a UID recycled during the slow settlement, close
+        // or audit of this tick must be seen by the gate (Codex wave-1 review).
+        *self.graph.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let graph = self.graph().await?;
         let metagraph = payout_metagraph(&graph)?;
         let summary = &planned.closed.summary;
         let payees: Vec<(Uid, Hotkey)> = summary
@@ -308,8 +386,34 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
     }
 
     async fn our_uid(&self) -> Result<Uid, SignerError> {
-        let graph = self.signer.chain.metagraph(self.signer.config.netuid).await?;
+        let graph = self.graph().await?;
         graph.uid_of(&self.signer.hotkey).ok_or(SignerError::Chain(ClientError::NoNeuron))
+    }
+
+    /// After a write of unknown outcome: whether our `LastUpdate` moved past `before`, and if so
+    /// whether `Weights` hold `row`.
+    async fn what_landed(&self, us: Uid, before: Block, row: &WeightRow) -> Outcome {
+        let netuid = self.signer.config.netuid;
+        let chain = &self.signer.chain;
+        match chain.last_update(netuid, us).await {
+            Ok(now) if now == before => Outcome::Nothing,
+            Ok(now) => match chain.weights(netuid, us).await {
+                Ok(stored) if read_back(row, &stored).is_ok() => Outcome::Row(now),
+                _ => Outcome::Unknown,
+            },
+            Err(_) => Outcome::Unknown,
+        }
+    }
+
+    /// Mode B: whether the burn row is stored and was written in this epoch.
+    async fn burn_stands(&self, us: Uid, burn: &WeightRow) -> Result<bool, SignerError> {
+        let netuid = self.signer.config.netuid;
+        let chain = &self.signer.chain;
+        let this_epoch = chain.subnet(netuid).await?.last_epoch_block;
+        if chain.last_update(netuid, us).await? < this_epoch {
+            return Ok(false);
+        }
+        Ok(read_back(burn, &chain.weights(netuid, us).await?).is_ok())
     }
 
     /// The burn row, through the P8 checks before any write: a burn UID not the owner's, or ours
@@ -319,7 +423,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let netuid = self.signer.config.netuid;
         let mode = self.signer.chain.subnet(netuid).await?.mode;
         let burn = WeightRow::all_burn(mode, self.signer.config.burn_uid);
-        let graph = self.signer.chain.metagraph(netuid).await?;
+        let graph = self.graph().await?;
         let us =
             graph.uid_of(&self.signer.hotkey).ok_or(SignerError::Chain(ClientError::NoNeuron))?;
         let metagraph = payout_metagraph(&graph)?;
@@ -373,6 +477,21 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         // commit was due is set instead (a commit would be refused forever), and the reverse.
         (self.burn_due, self.burn_commit_due) =
             burn_owed(self.burn_due, self.burn_commit_due, commit_reveal);
+        if self.burn_due || self.burn_commit_due {
+            // The P8 checks of an owed burn see the chain as it is now, not as the tick began:
+            // settling and closing may have taken minutes (Codex wave-1 pass 2).
+            *self.graph.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        if self.burn_due {
+            let burn = self.burn_row().await?;
+            let us = self.our_uid().await?;
+            // Only a burn positively read back is skipped: an unreadable row is written over.
+            if self.burn_stands(us, &burn).await.unwrap_or(false) {
+                // Already written this epoch (a write whose outcome was unknown, or the
+                // watchdog's): another would only take the rate limit from the plan.
+                self.burn_due = false;
+            }
+        }
         if self.burn_due {
             let burn = self.burn_row().await?;
             match restore_burn(&self.signer.chain, netuid, self.our_uid().await?, &burn).await {
@@ -409,16 +528,22 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let us = self.our_uid().await?;
         let corrupt = self.faults.corrupt_readback;
         let epoch = planned.closed.summary.claim_epoch;
+        let before = self.signer.chain.last_update(netuid, us).await?;
         let sent = set_and_read_back(&self.signer.chain, netuid, us, plan.row(), corrupt).await;
-        // A row that may have landed but could not be read back is unconfirmed: burn goes back
-        // before the plan is tried again.
         let sent = match sent {
             Ok(sent) => sent,
-            Err(e) => {
-                // A refusal never landed; anything else may have.
-                self.burn_due |= !matches!(e, ClientError::Refused(_));
-                return Err(e.into());
-            }
+            // A refusal never landed.
+            Err(e @ ClientError::Refused(_)) => return Err(e.into()),
+            // Anything else may have: the chain says what it holds now (release review P0: on
+            // finney, assuming the worst owed a burn that took the rate limit from every retry).
+            Err(e) => match self.what_landed(us, before, plan.row()).await {
+                Outcome::Nothing => return Err(e.into()),
+                Outcome::Row(block) => ReadBack::Matched(Landed { block }),
+                Outcome::Unknown => {
+                    self.burn_due = true;
+                    return Err(e.into());
+                }
+            },
         };
         match sent {
             ReadBack::Matched(landed) => {
