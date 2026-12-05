@@ -89,7 +89,7 @@ field is an error.
 | `chain_url` | a subtensor node: `wss://entrypoint-finney.opentensor.ai:443`, or your own finney node |
 | `network` | `finney` (mainnet); `test` and `local` exist for our test chains |
 | `netuid` | `46` |
-| `burn_uid` | `0`: the UID that receives the weight the burn row gives |
+| `burn_uid` | `238`: the UID that receives the weight the burn row gives. It must be a UID the chain burns: the subnet owner hotkey's, or another hotkey of the owner's coldkey. On SN46 that is the validator's own UID 238, which is allowed only because its hotkey is `SubnetOwnerHotkey[46]` (the chain keeps the owner's self-weight and burns it). Any other UID is refused at start with exit 78 |
 | `units_per_alpha` | `1000000000` (ledger units per alpha); keep the example's value unless we tell you otherwise |
 | `validator_hotkey` | your validator hotkey's ss58 address; it must be the hotkey in `hotkey.uri` |
 | `signer_public_key` | what `--new-key signer.key` printed |

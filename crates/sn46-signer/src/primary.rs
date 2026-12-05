@@ -312,8 +312,9 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         graph.uid_of(&self.signer.hotkey).ok_or(SignerError::Chain(ClientError::NoNeuron))
     }
 
-    /// The burn row, through the P8 checks before any write: a burn UID that is ours or not the
-    /// owner's would pay someone (as the watchdog checks its own).
+    /// The burn row, through the P8 checks before any write: a burn UID not the owner's, or ours
+    /// while we are not the subnet owner hotkey, would pay someone (as the watchdog checks its
+    /// own).
     async fn burn_row(&self) -> Result<WeightRow, SignerError> {
         let netuid = self.signer.config.netuid;
         let mode = self.signer.chain.subnet(netuid).await?.mode;
@@ -322,7 +323,12 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let us =
             graph.uid_of(&self.signer.hotkey).ok_or(SignerError::Chain(ClientError::NoNeuron))?;
         let metagraph = payout_metagraph(&graph)?;
-        let context = SubmitContext { submitter: us, mode, metagraph: &metagraph };
+        let context = SubmitContext {
+            submitter: us,
+            submitter_is_owner_hotkey: graph.is_owner_hotkey(&self.signer.hotkey),
+            mode,
+            metagraph: &metagraph,
+        };
         check_before_submit(&burn, &context)
             .map_err(|r| SignerError::Ledger(format!("burn row refused by the P8 checks: {r}")))?;
         Ok(burn)

@@ -1,6 +1,7 @@
 //! The last checks before anything is sent (experiment B's pre-submit checks that need the chain,
 //! plus the P8 checks of the payout core). Any failure sends the burn row instead; a burn row
-//! that fails P8 itself (a burn UID that is ours, or not the owner's) sends nothing.
+//! that fails P8 itself (a burn UID not the owner's, or ours while we are not the subnet owner
+//! hotkey) sends nothing.
 
 use sn46_chain::Metagraph as ChainGraph;
 use sn46_payout::submit::{SubmitContext, SubmitRefusal, check_before_submit};
@@ -51,12 +52,16 @@ pub struct Gate<'a> {
 }
 
 /// Whether every UID the row weights is still held by the hotkey the audit paid, and not by a
-/// hotkey of the owner's coldkey.
+/// hotkey of the owner's coldkey or the subnet owner hotkey (the chain burns what those earn).
 pub fn payees_unchanged(row: &WeightRow, payees: &[(Uid, Hotkey)], chain: &ChainGraph) -> bool {
     row.entries().iter().all(|(uid, _)| {
         let expected = payees.iter().find(|(p, _)| p == uid).map(|(_, hotkey)| hotkey);
         let holder = chain.neuron(*uid);
-        holder.is_some_and(|n| Some(&n.hotkey) == expected && n.coldkey != chain.owner_coldkey)
+        holder.is_some_and(|n| {
+            Some(&n.hotkey) == expected
+                && n.coldkey != chain.owner_coldkey
+                && !chain.is_owner_hotkey(&n.hotkey)
+        })
     })
 }
 
@@ -73,7 +78,12 @@ pub fn stake_share_permille(chain: &ChainGraph, ours: &Hotkey) -> u32 {
 /// The plan for this epoch, or the refusal of the burn row itself (then nothing is sent).
 pub fn plan(gate: &Gate<'_>) -> Result<Plan, SubmitRefusal> {
     let submitter = gate.chain.uid_of(&gate.ours).ok_or(SubmitRefusal::BurnUidIsSubmitter)?;
-    let context = SubmitContext { submitter, mode: gate.mode, metagraph: gate.metagraph };
+    let context = SubmitContext {
+        submitter,
+        submitter_is_owner_hotkey: gate.chain.is_owner_hotkey(&gate.ours),
+        mode: gate.mode,
+        metagraph: gate.metagraph,
+    };
     let burn = WeightRow::all_burn(gate.mode, gate.burn_uid);
     check_before_submit(&burn, &context)?;
     let burn_for = |why| Ok(Plan::Burn { row: burn.clone(), why });

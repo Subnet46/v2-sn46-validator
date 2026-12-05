@@ -60,11 +60,6 @@ const WATCH: Duration = Duration::from_secs(6);
 /// Chain outages in a row after which the node connection is made anew.
 const RECONNECT_AFTER: u32 = 5;
 
-/// Whether a tick failed for the chain connection.
-fn is_outage(e: &sn46_signer::SignerError) -> bool {
-    matches!(e, sn46_signer::SignerError::Chain(sn46_chain::ClientError::Unavailable))
-}
-
 /// Between two ticks.
 const TICK: Duration = Duration::from_secs(2);
 
@@ -241,6 +236,7 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     probe_ledger(&store).await;
     let chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
+    sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
     let signer = Signer { ledger, store, chain, config, key, auditor: auditor_key, hotkey };
     let mut primary = Primary::new(signer, auditor, faults, log.clone());
     let mut outages = 0u32;
@@ -248,7 +244,7 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
         if let Err(e) = primary.tick().await {
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             log.log(now(), &EpochEvent::ChainUnavailable { detail });
-            outages = if is_outage(&e) { outages.saturating_add(1) } else { 0 };
+            outages = if e.is_outage() { outages.saturating_add(1) } else { 0 };
         } else {
             outages = 0;
         }
@@ -271,6 +267,7 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     let ours = Hotkey::from_public_key(pair.public_key().0);
     let mut chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &ours, &config.validator).await?;
+    sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &ours).await?;
     let mut outages = 0u32;
     loop {
         let looked = watch(&chain, config.netuid, config.burn_uid, &ours).await;

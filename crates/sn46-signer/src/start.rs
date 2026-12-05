@@ -3,6 +3,9 @@
 //! writes anything to the chain.
 
 use sn46_chain::{ChainClient, ClientError};
+use sn46_epoch::view::payout_metagraph;
+use sn46_payout::submit::{SubmitContext, SubmitRefusal, check_before_submit};
+use sn46_types::epoch::WeightRow;
 use sn46_types::ids::{Hotkey, Netuid, Uid};
 
 /// Why a process refuses to start. Every one but `Chain` is the operator's to fix.
@@ -22,6 +25,12 @@ pub enum StartError {
          until it holds one, then start again"
     )]
     NoPermit { hotkey: Hotkey, uid: u16, netuid: u16 },
+    #[error(
+        "burn_uid {uid} cannot take the burn row ({why}): set it to the UID of the subnet owner \
+         hotkey or another hotkey of the owner's coldkey; it may be this validator's own UID only \
+         when this validator's hotkey is the subnet owner hotkey"
+    )]
+    BurnUid { uid: u16, why: SubmitRefusal },
     #[error("chain: {0}")]
     Chain(ClientError),
 }
@@ -57,4 +66,28 @@ pub async fn check_hotkey<C: ChainClient>(
         return Err(StartError::NoPermit { hotkey, uid: uid.get(), netuid: netuid.get() });
     }
     Ok(uid)
+}
+
+/// The burn row `burn_uid` gives, through the P8 checks as the signer and the watchdog send it:
+/// refused at start (exit 78, the operator's to fix) rather than on every tick.
+pub async fn check_burn_uid<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    burn_uid: Uid,
+    ours: &Hotkey,
+) -> Result<(), StartError> {
+    let mode = chain.subnet(netuid).await.map_err(StartError::Chain)?.mode;
+    let graph = chain.metagraph(netuid).await.map_err(StartError::Chain)?;
+    let submitter = graph.uid_of(ours).ok_or(StartError::Chain(ClientError::NoNeuron))?;
+    let metagraph = payout_metagraph(&graph)
+        .map_err(|_| StartError::Chain(ClientError::Decode("metagraph")))?;
+    let context = SubmitContext {
+        submitter,
+        submitter_is_owner_hotkey: graph.is_owner_hotkey(ours),
+        mode,
+        metagraph: &metagraph,
+    };
+    let burn = WeightRow::all_burn(mode, burn_uid);
+    check_before_submit(&burn, &context)
+        .map_err(|why| StartError::BurnUid { uid: burn_uid.get(), why })
 }

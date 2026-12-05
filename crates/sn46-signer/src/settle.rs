@@ -1,9 +1,11 @@
-//! After the row paid: what the chain credited each line's hotkey across the epoch block that
-//! ended the pay epoch (the change of `TotalHotkeyAlpha`, experiment B), settled against the
-//! claim epoch's summary (C4), the rest carried, written to `validator.epoch_payouts`.
+//! After the row paid: what the paying epoch credited each line (`sn46_epoch::view::credits_at`:
+//! what it emitted to the line's UID as miner incentive, never the change of `TotalHotkeyAlpha`,
+//! which also holds stake dividends; issue 14), settled against the claim epoch's summary (C4), the
+//! rest carried, written to `validator.epoch_payouts`.
 
 use sn46_chain::ChainClient;
 use sn46_epoch::store::PayoutRow;
+use sn46_epoch::view::credits_at;
 use sn46_payout::summary::{Settlement, settle_epoch};
 use sn46_types::epoch::{AlphaRao, Credited};
 use sn46_types::ids::{Block, Hotkey};
@@ -18,14 +20,9 @@ pub async fn credits<C: ChainClient>(
     closed: &Closed,
     paid_at: Block,
 ) -> Result<Vec<(Hotkey, AlphaRao)>, SignerError> {
-    let before = Block::new(paid_at.get().saturating_sub(1));
-    let netuid = signer.config.netuid;
-    let mut out = Vec::with_capacity(closed.summary.miners.len());
-    for line in &closed.summary.miners {
-        let after = signer.chain.hotkey_alpha_at(netuid, &line.hotkey, paid_at).await?;
-        let earlier = signer.chain.hotkey_alpha_at(netuid, &line.hotkey, before).await?;
-        out.push((line.hotkey, AlphaRao::new(after.saturating_sub(earlier))));
-    }
+    let config = &signer.config;
+    let out = credits_at(&signer.chain, config.netuid, &config.validator, &closed.summary, paid_at)
+        .await?;
     debug_assert_eq!(out.len(), closed.summary.miners.len());
     Ok(out)
 }
