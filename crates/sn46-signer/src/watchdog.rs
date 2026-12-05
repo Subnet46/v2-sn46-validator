@@ -104,6 +104,12 @@ async fn primary_alive<C: ChainClient>(
     if last.get() >= this_epoch {
         return Ok(true);
     }
+    // Mode B: the primary re-stores the burn row right after every boundary, so an epoch with no
+    // write is a dead primary, and its last real row would pay again at this boundary (release
+    // review P1-1). Two epochs are for mode A's close cadence only.
+    if !params.commit_reveal {
+        return Ok(false);
+    }
     let before = Block::new(this_epoch.saturating_sub(1));
     let previous = chain.last_epoch_at(netuid, before).await?.get();
     if last.get() < previous {
