@@ -3719,9 +3719,10 @@ dependencies = [
 [[package]]
 name = "sn46-chain"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=b87bec75bec5b9bb1a826deba379406f13540cc8#b87bec75bec5b9bb1a826deba379406f13540cc8"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-chain.git?rev=52951956f3d90219ef6e5d60d638c251ba4e1e96#52951956f3d90219ef6e5d60d638c251ba4e1e96"
 dependencies = [
  "ark-serialize 0.4.2",
+ "futures-util",
  "rand_core 0.6.4",
  "sha2 0.10.9",
  "sn46-types",
@@ -3736,7 +3737,7 @@ dependencies = [
 [[package]]
 name = "sn46-epoch"
 version = "0.0.0"
-source = "git+ssh://git@github.com/Subnet46/v2-sn46-epoch.git?rev=30c643f26de85e825a19a69371b9bc9b46cc8846#30c643f26de85e825a19a69371b9bc9b46cc8846"
+source = "git+ssh://git@github.com/Subnet46/v2-sn46-epoch.git?rev=4bc38c3275eaaf1cbf7296cc1ce09644c6a1a7fc#4bc38c3275eaaf1cbf7296cc1ce09644c6a1a7fc"
 dependencies = [
  "diesel",
  "diesel-async",

@@ -43,6 +43,8 @@ pub struct Faults {
 struct Planned {
     closed: Closed,
     audited_ok: bool,
+    /// Re-planned at a start with no verdict stored: audited once the owed burn is written.
+    reaudit: bool,
 }
 
 /// A row sent (or, after a restart, maybe sent), waiting for the boundary that pays it.
@@ -79,6 +81,8 @@ pub struct Primary<C, A> {
 const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// The longest close and audit a tick waits for.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+/// A stored verdict's read; past it the plan stays unaudited (sent as burn).
+const VERDICT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `future`, or a `Ledger` error naming `what` once `limit` has passed.
 async fn bounded<T>(
@@ -148,7 +152,9 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let netuid = self.signer.config.netuid;
         let params = self.signer.chain.subnet(netuid).await?;
         if !self.recovered {
-            if let Err(e) = self.recover(params.commit_reveal).await {
+            // Bounded: a stalled database must not keep the safety burn below from running.
+            let recovered = bounded(SETTLE_LIMIT, "recovery", self.recover(params.commit_reveal));
+            if let Err(e) = recovered.await {
                 // The safety burn does not wait for the database: write it, then report.
                 (self.burn_due, self.burn_commit_due) =
                     burn_owed(true, false, params.commit_reveal);
@@ -229,8 +235,35 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
     async fn recover(&mut self, commit_reveal: bool) -> Result<(), SignerError> {
         self.adopt_unsettled().await?;
         let stands = !commit_reveal && self.sent_row_stands().await?;
+        if !commit_reveal && !stands {
+            self.replan_unsent().await?;
+        }
         self.burn_due = !commit_reveal && !stands;
         self.burn_commit_due = commit_reveal;
+        Ok(())
+    }
+
+    /// Mode B, at a start: a summary closed at the boundary just passed whose row is not on chain
+    /// was closed but never sent (the predecessor stopped in between: mainnet, 5 Dec). It is
+    /// planned again, so its row goes in its own epoch after the burn; taken as sent, its epoch
+    /// would go unpaid. Its audit is run again when no verdict is stored.
+    async fn replan_unsent(&mut self) -> Result<(), SignerError> {
+        let netuid = self.signer.config.netuid;
+        let Some(sent) = &self.sent else { return Ok(()) };
+        let claim = sent.closed.summary.claim_epoch;
+        if sent.commit.is_some()
+            || self.signer.chain.subnet(netuid).await?.last_epoch_block != claim.end()
+        {
+            return Ok(());
+        }
+        let key = key_of(&claim)?;
+        let hash = sent.closed.stored.hash;
+        let store = &self.signer.store;
+        // Only the stored verdict here: an audit (minutes) waits until the owed burn is written.
+        let ok = audited_ok(store, &self.signer.auditor, key, &hash).await.unwrap_or(false);
+        if let Some(sent) = self.sent.take() {
+            self.planned = Some(Planned { closed: sent.closed, audited_ok: ok, reaudit: !ok });
+        }
         Ok(())
     }
 
@@ -332,7 +365,8 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
             Ok(()) => audited_ok(store, &self.signer.auditor, key, &closed.stored.hash).await,
             Err(_) => Ok(false),
         };
-        self.planned = Some(Planned { closed, audited_ok: *ok.as_ref().unwrap_or(&false) });
+        self.planned =
+            Some(Planned { closed, audited_ok: *ok.as_ref().unwrap_or(&false), reaudit: false });
         audited.and(ok.map(|_| ()))
     }
 
@@ -447,6 +481,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         if self.planned.is_none() {
             return Ok(());
         }
+        self.reaudit_planned().await;
         // A plan is sent only in the epoch right after the one it closed: a later send would be
         // paid at another boundary than the one it is settled against. Missed, it is parked.
         let now_epoch = self.signer.chain.subnet(self.signer.config.netuid).await?.last_epoch_block;
@@ -466,6 +501,24 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
                 self.planned = Some(planned);
                 if too_fast(&e) { Ok(()) } else { Err(e) }
             }
+        }
+    }
+
+    /// A plan taken up at a start without a verdict is audited now, its burn written first.
+    async fn reaudit_planned(&mut self) {
+        let Some(planned) = self.planned.as_mut().filter(|p| p.reaudit) else { return };
+        planned.reaudit = false;
+        let key = match key_of(&planned.closed.summary.claim_epoch) {
+            Ok(key) => key,
+            Err(_) => return,
+        };
+        let hash = planned.closed.stored.hash;
+        if self.auditor.audit(key, self.faults.force_fail_audit).await.is_ok() {
+            let store = &self.signer.store;
+            let verdict = audited_ok(store, &self.signer.auditor, key, &hash);
+            planned.audited_ok = tokio::time::timeout(VERDICT_LIMIT, verdict)
+                .await
+                .is_ok_and(|ok| ok.unwrap_or(false));
         }
     }
 
