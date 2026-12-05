@@ -282,10 +282,13 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
             return Ok(false);
         }
         let us = self.our_uid().await?;
-        if self.signer.chain.last_update(netuid, us).await? <= claim_end {
+        let last = self.signer.chain.last_update(netuid, us).await?;
+        if last <= claim_end {
             return Ok(false);
         }
-        let stored = self.signer.chain.weights(netuid, us).await?;
+        // The row our last write stored, read at its block: two head reads may come from two
+        // nodes behind the entrypoint's load balancer, one a block behind (mainnet 5 Dec).
+        let stored = self.signer.chain.weights_at(netuid, us, last).await?;
         Ok(read_back(&sent.closed.row, &stored).is_ok())
     }
 
@@ -431,7 +434,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let chain = &self.signer.chain;
         match chain.last_update(netuid, us).await {
             Ok(now) if now == before => Outcome::Nothing,
-            Ok(now) => match chain.weights(netuid, us).await {
+            Ok(now) => match chain.weights_at(netuid, us, now).await {
                 Ok(stored) if read_back(row, &stored).is_ok() => Outcome::Row(now),
                 _ => Outcome::Unknown,
             },
@@ -444,10 +447,11 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let netuid = self.signer.config.netuid;
         let chain = &self.signer.chain;
         let this_epoch = chain.subnet(netuid).await?.last_epoch_block;
-        if chain.last_update(netuid, us).await? < this_epoch {
+        let last = chain.last_update(netuid, us).await?;
+        if last < this_epoch {
             return Ok(false);
         }
-        Ok(read_back(burn, &chain.weights(netuid, us).await?).is_ok())
+        Ok(read_back(burn, &chain.weights_at(netuid, us, last).await?).is_ok())
     }
 
     /// The burn row, through the P8 checks before any write: a burn UID not the owner's, or ours
