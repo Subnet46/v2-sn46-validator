@@ -138,25 +138,63 @@ async fn audit_cost_plus(
     name: &str,
     work: &[(sn46_types::ids::Provider, Option<sn46_types::routing::SpeedStep>, u64)],
 ) -> Option<Result<(), &'static str>> {
-    use sn46_types::ids::{RateVersion, UnixMillis};
-    use sn46_types::record::{Seq, SettlementFields, SettlementRecord};
-    use sn46_types::units::{Amount, Units};
-    let db = TestDb::new(name).await?;
     let card = "version = 2\nmodel = \"deepseek-ai/DeepSeek-V4.1-Flash-1017\"\n\
         price = { prompt = 3000, cached = 54, completion = 12000 }\nbonus_min = 10\n\
         bonus_max = 20\n[provider_costs]\ndeepinfra = { prompt = 1400, cached = 40, completion = \
         4200 }\nengy = { prompt = 600, cached = 60, completion = 2400 }\n";
+    let work: Vec<_> = work.iter().map(|&(p, s, owed)| (p, s, 0, owed)).collect();
+    audit_on_card(name, card, &work).await
+}
+
+/// Reference (ADR 0027): the auditor recomputes each settlement's owed from the card's rate, the
+/// speed step's bonus and the record's expected cached tokens, whatever the provider costs. An
+/// honest close passes; one paid as if nothing were expected cached fails with "owed".
+#[tokio::test(flavor = "multi_thread")]
+async fn every_reference_settlement_is_recomputed_from_r_speed_and_expected_cached() {
+    use sn46_types::ids::Provider;
+    use sn46_types::routing::SpeedStep;
+    let card = "version = 2\nmodel = \"deepseek-ai/DeepSeek-V4.1-Flash-1017\"\n\
+        price = { prompt = 3000, cached = 54, completion = 12000 }\nbonus_min = 10\n\
+        bonus_max = 20\nreference = { prompt = 1500, cached = 45, completion = 7100 }\n\
+        [provider_costs]\ndeepinfra = { prompt = 1400, cached = 40, completion = 4200 }\n\
+        engy = { prompt = 600, cached = 60, completion = 2400 }\n";
+    // 1_000 prompt tokens each: 1_000 x 1_500 x 1.1; (600 x 45 + 400 x 1_500) x 1.2;
+    // 1_000 x 45 x 1.15.
+    let honest = [
+        (Provider::DeepInfra, None, 0, 1_650_000),
+        (Provider::Engy, Some(SpeedStep::OneAndAHalf), 600, 752_400),
+        (Provider::DeepInfra, Some(SpeedStep::One), 1_000, 51_750),
+    ];
+    let Some(verdict) = audit_on_card("reference_honest", card, &honest).await else { return };
+    assert_eq!(verdict, Ok(()));
+    let mut wrong = honest;
+    wrong[1].3 = 1_800_000; // paid on all 1_000 as fresh with 600 expected cached
+    assert_eq!(audit_on_card("reference_wrong", card, &wrong).await, Some(Err("owed")));
+}
+
+/// Settles 1_000-prompt-token answers at (provider, speed, expected cached, owed) on `card`
+/// (version 2), closes the epoch and audits it. `None` without a database.
+async fn audit_on_card(
+    name: &str,
+    card: &str,
+    work: &[(sn46_types::ids::Provider, Option<sn46_types::routing::SpeedStep>, u64, u64)],
+) -> Option<Result<(), &'static str>> {
+    use sn46_types::ids::{RateVersion, UnixMillis};
+    use sn46_types::record::{Seq, SettlementFields, SettlementRecord};
+    use sn46_types::units::{Amount, Units};
+    let db = TestDb::new(name).await?;
     db.sql(&format!("INSERT INTO ledger.rate_cards VALUES (2, convert_to('{card}', 'UTF8'), 0)"))
         .await
         .unwrap();
     let batch: Vec<_> = work
         .iter()
         .enumerate()
-        .map(|(i, &(provider, speed, owed))| {
+        .map(|(i, &(provider, speed, expected_cached, owed))| {
             let base = *common::record(i as u128 + 1, 1_000).fields();
             let owed = Amount::new(Units::new(owed));
             let rate_version = RateVersion::new(2);
-            let f = SettlementFields { provider, speed, rate_version, owed, ..base };
+            let f =
+                SettlementFields { provider, speed, rate_version, owed, expected_cached, ..base };
             (Seq::new(i as u64 + 1), SettlementRecord::new(f).unwrap())
         })
         .collect();
