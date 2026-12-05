@@ -7,7 +7,7 @@ mod common;
 
 use common::{NETUID, VALIDATOR, chain};
 use sn46_chain::ChainClient;
-use sn46_signer::watchdog::{Watch, dead_man_bound_blocks, margin, watch};
+use sn46_signer::watchdog::{Watch, dead_man_bound_blocks, margin, watch, watch_with};
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Hotkey, Uid};
 
@@ -193,4 +193,32 @@ async fn the_owner_hotkey_watchdog_burns_on_its_own_uid() {
     other.advance(other.blocks_to_epoch() - margin(40));
     assert!(watch(&dog, NETUID, burn_uid, &ours).await.is_err());
     assert!(dog.weights(NETUID, Uid::new(1)).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_remembered_uid_is_checked_against_the_metagraph_once_an_epoch_near_its_end() {
+    // Control, 5 Dec: a metagraph read every check spent the public node's work budget; the
+    // watchdog now remembers our UID, and checks it once per epoch near its end before it judges
+    // the primary (a recycled UID must not pass for ours: Codex).
+    let fake = chain(ConsensusMode::Null, false);
+    let dog = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let ours = Hotkey::from_public_key(VALIDATOR);
+    let burn_uid = Uid::new(0);
+    fake.advance(fake.blocks_to_epoch());
+    fake.advance(1);
+    let mut known = None;
+    let seen = watch_with(&dog, NETUID, burn_uid, &ours, &mut known).await.unwrap();
+    assert!(matches!(seen, Watch::Quiet { .. }));
+    assert_eq!(known.map(|(uid, _)| uid), Some(Uid::new(1)), "our UID is remembered");
+    // Learnt early in the epoch, it is not yet confirmed for the epoch's end.
+    assert_eq!(known.map(|(_, checked)| checked), Some(sn46_types::ids::Block::new(0)));
+    // A wrong UID remembered from an earlier epoch, near the end of a silent one: corrected from
+    // the metagraph before the primary is judged, then the burn with the right UID.
+    known = Some((Uid::new(7), sn46_types::ids::Block::new(0)));
+    fake.advance(fake.blocks_to_epoch() - margin(40));
+    let seen = watch_with(&dog, NETUID, burn_uid, &ours, &mut known).await.unwrap();
+    assert!(matches!(seen, Watch::Burned { .. }));
+    assert_eq!(known.map(|(uid, _)| uid), Some(Uid::new(1)));
+    let burn = WeightRow::all_burn(ConsensusMode::Null, burn_uid);
+    assert_eq!(dog.weights(NETUID, Uid::new(1)).await.unwrap(), burn.stored());
 }
