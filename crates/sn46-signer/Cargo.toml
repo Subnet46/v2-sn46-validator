@@ -1,0 +1,43 @@
+[package]
+name = "sn46-signer"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The validator's signer (PRD P6): closes epochs into audited summaries, submits the row or the burn row in mode A (Yuma, commit-reveal) or B (null, read back), settles against what the chain credited; and the burn-only watchdog."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sn46-signer"
+path = "src/main.rs"
+
+[features]
+# Dev builds only: `--corrupt-readback` for the mode B read-back test, and the auditor's
+# `--force-fail` (X11). Release and canary builds refuse it.
+dev = ["sn46-audit/dev"]
+
+[dependencies]
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
+# Summary hashing and signing (ed25519 on aws-lc-rs, ADR 0020).
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
+sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "e1f3e0115690c6bfb499dab8bb8feda8c2197acc" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "af6016c0b0aafd5c22ff41c2f2e6ac0333cb16e7" }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "bd303b12929a20df86191225a3f491c29fd61f90" }
+# The auditor's verdict check (`verdict_is_ok`): the signer runs the auditor as its own process.
+sn46-audit = { path = "../sn46-audit" }
+# The ledger's epoch watermark (the advisory lock, C2).
+sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "ca1a52f74fdd90ac5b5cf6a2f1e245d88a440452" }
+# The validator hotkey (sr25519, ADR 0020 allows it in the validator only).
+subxt-signer = { version = "0.51", features = ["sr25519"] }
+# The runtime, the auditor child process and its deadline, and the poll timer.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time"] }
+# Module-owned error types (STYLE.md).
+thiserror = "2"
+
+[dev-dependencies]
+# The live end-to-end test reads the subnet setup's state file.
+serde_json = "1"
+diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
+diesel-async = { version = "0.10", features = ["postgres"] }
