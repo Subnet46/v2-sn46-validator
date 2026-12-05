@@ -515,3 +515,104 @@ async fn mode_b_a_row_that_landed_but_answered_unavailable_counts_as_sent() {
     assert!(line.credited.get() > 0, "the miner was paid: {line:?}");
     db.finish().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_restart_between_the_close_and_the_send_still_sends_the_row_in_its_epoch() {
+    // Mainnet 5 Dec 15:37: the signer was restarted one second after a close, before its row was
+    // sent; the new process took the stored summary as sent and the epoch went unpaid.
+    let Some(db) = TestDb::new("mode_b_restart_before_send").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    fake.set_rate_limit(1_000); // the predecessor closes but cannot send
+    let mut first = primary(&db, &fake, Faults::default());
+    first.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let _ = first.tick().await; // closed, audited and planned; the burn and the row wait
+    let key = sn46_epoch::key_of(&first_summary_epoch(&db).await).unwrap();
+    assert!(!pays_the_miner(&fake).await);
+    drop(first);
+    fake.set_rate_limit(12);
+    let mut second = primary(&db, &fake, Faults::default());
+    let mut landed = false;
+    while fake.blocks_to_epoch() > 2 {
+        let _ = second.tick().await;
+        if pays_the_miner(&fake).await {
+            landed = true;
+            break;
+        }
+        fake.advance(1);
+    }
+    assert!(landed, "the row closed before the restart was sent in its epoch");
+    fake.advance(fake.blocks_to_epoch());
+    second.tick().await.unwrap();
+    assert!(db.store.settled(key).await.unwrap());
+    let line = *second.last_settlement().unwrap().lines.first().unwrap();
+    assert!(line.credited.get() > 0, "the miner was paid: {line:?}");
+    db.finish().await;
+}
+
+/// The in-process auditor, noting whether the burn row stood on chain when it was called.
+struct BurnFirst {
+    inner: InProcess,
+    burn_stood: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Auditor for BurnFirst {
+    async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
+        let stored = self.inner.chain.weights(NETUID, Uid::new(1)).await.unwrap();
+        let burn = stored == vec![(Uid::new(0), 65_535)];
+        self.burn_stood.store(burn, std::sync::atomic::Ordering::SeqCst);
+        self.inner.audit(key, force_fail).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_restart_before_the_audit_writes_the_burn_before_auditing_then_sends_the_row() {
+    // Codex (restart-replan): the recovery audit takes minutes; the last epoch's real row must
+    // not stand meanwhile.
+    let Some(db) = TestDb::new("mode_b_restart_before_audit").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let real = sn46_types::epoch::WeightRow::for_mode(
+        ConsensusMode::Null,
+        vec![(Uid::new(5), 65_535)],
+        (Uid::new(0), 1),
+    )
+    .unwrap();
+    ours.set_weights(NETUID, &real).await.unwrap();
+    fake.set_rate_limit(1_000); // neither the burn nor a row goes before the restart
+    let signer = primary(&db, &fake, Faults::default()).signer;
+    let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
+    let mut first = Primary::new(signer, Broken, Faults::default(), log);
+    let _ = first.tick().await;
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let _ = first.tick().await; // closed and stored; the audit cannot run
+    drop(first);
+    fake.set_rate_limit(12);
+    let burn_stood = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let base = primary(&db, &fake, Faults::default());
+    let inner = InProcess { store: db.audit_store.clone(), chain: ours.clone(), config: config() };
+    let auditor = BurnFirst { inner, burn_stood: burn_stood.clone() };
+    let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
+    let mut second = Primary::new(base.signer, auditor, Faults::default(), log);
+    let mut landed = false;
+    while fake.blocks_to_epoch() > 2 {
+        let _ = second.tick().await;
+        if pays_the_miner(&fake).await
+            && !ours
+                .weights(NETUID, Uid::new(1))
+                .await
+                .unwrap()
+                .iter()
+                .any(|(u, w)| *u == Uid::new(5) && *w == 65_535)
+        {
+            landed = true;
+            break;
+        }
+        fake.advance(1);
+    }
+    assert!(burn_stood.load(std::sync::atomic::Ordering::SeqCst), "burn written before the audit");
+    assert!(landed, "the audited row was sent in its epoch");
+    db.finish().await;
+}
