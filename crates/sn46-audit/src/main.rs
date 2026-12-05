@@ -120,7 +120,19 @@ async fn connect_chain(
 ) -> Result<LiveChain, String> {
     let checks = deploy.chain_checks().map_err(|e| e.to_string())?;
     log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
-    LiveChain::connect_with(&deploy.chain_url, pair, checks)
+    let chain = LiveChain::connect_with(&deploy.chain_url, pair.clone(), checks)
         .await
-        .map_err(|e| format!("chain: {e}"))
+        .map_err(|e| format!("chain: {e}"))?;
+    let Some(archive) = &deploy.archive_url else { return Ok(chain) };
+    match chain.with_archive(archive).await {
+        Ok(chain) => Ok(chain),
+        // Without the archive a recent epoch still audits; an old one fails as unavailable.
+        Err(e) => {
+            let detail = sn46_log::Detail::from_untrusted(&format!("archive {archive}: {e}"));
+            log.log(now(), &sn46_log::events::EpochEvent::ChainUnavailable { detail });
+            LiveChain::connect_with(&deploy.chain_url, pair, checks)
+                .await
+                .map_err(|e| format!("chain: {e}"))
+        }
+    }
 }
