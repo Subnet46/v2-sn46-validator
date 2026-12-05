@@ -456,3 +456,62 @@ async fn the_owner_hotkey_validator_burns_on_its_own_uid_and_pays_the_miner() {
     assert_eq!(client.weights(NETUID, Uid::new(1)).await.unwrap(), vec![(Uid::new(1), 65_535)]);
     db.finish().await;
 }
+
+/// Whether our stored row pays the miner's UID.
+async fn pays_the_miner(fake: &FakeChain) -> bool {
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let stored = ours.weights(NETUID, Uid::new(1)).await.unwrap();
+    stored.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_on_finney_the_row_lands_after_the_boundary_burn_despite_an_unclean_rate_limit() {
+    // Release review P0 (5 Dec): finney answered a write inside the 100-block limit with an
+    // outage, not TooFast; the signer then owed burn again and the audited row never landed.
+    let Some(db) = TestDb::new("mode_b_finney_rate_limit").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    // Finney's ratio: a 100-block limit in a 360-block epoch (the test config's tempo is 40).
+    fake.set_rate_limit(12);
+    fake.set_unclean_rate_limit(true);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let mut landed = false;
+    while fake.blocks_to_epoch() > 2 {
+        let _ = p.tick().await;
+        if pays_the_miner(&fake).await {
+            landed = true;
+            break;
+        }
+        fake.advance(2);
+    }
+    assert!(landed, "the audited row lands within the epoch after its close");
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_row_that_landed_but_answered_unavailable_counts_as_sent() {
+    // A lost finalization watch: the row is on chain. Assuming the worst would owe burn and put it
+    // back, so the miners would not be paid for the epoch.
+    let Some(db) = TestDb::new("mode_b_lost_outcome").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    let _ = p.tick().await; // the boundary: burn back, close, audit; the row waits for the limit
+    assert!(!pays_the_miner(&fake).await);
+    fake.lose_write_outcomes(1);
+    fake.advance(6);
+    let _ = p.tick().await;
+    assert!(pays_the_miner(&fake).await, "the row landed");
+    fake.advance(6);
+    p.tick().await.unwrap();
+    assert!(pays_the_miner(&fake).await, "and was not replaced by burn");
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap();
+    let line = p.last_settlement().unwrap().lines.first().unwrap().clone();
+    assert!(line.credited.get() > 0, "the miner was paid: {line:?}");
+    db.finish().await;
+}

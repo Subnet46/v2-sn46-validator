@@ -10,6 +10,7 @@
 
 use sn46_chain::{
     ChainClient, ClientError, Committed, Landed, commit_for_next_boundary, confirm_reveal,
+    rate_limit_open,
 };
 use sn46_payout::submit::read_back;
 use sn46_types::epoch::WeightRow;
@@ -57,6 +58,9 @@ pub async fn set_and_read_back<C: ChainClient>(
     row: &WeightRow,
     corrupt: bool,
 ) -> Result<ReadBack, ClientError> {
+    // Never a submission inside the rate limit: finney does not refuse one cleanly (5 Dec), and a
+    // write of unknown outcome costs the next row (release review P0).
+    rate_limit_open(chain, netuid, submitter).await?;
     let landed = chain.set_weights(netuid, row).await?;
     let mut stored = chain.weights(netuid, submitter).await?;
     if corrupt {
