@@ -616,3 +616,44 @@ async fn mode_b_a_restart_before_the_audit_writes_the_burn_before_auditing_then_
     assert!(landed, "the audited row was sent in its epoch");
     db.finish().await;
 }
+
+/// Whether the row at the head pays the miner, read at the head block (not through `weights`,
+/// whose stale-read knob is for the signer's own reads).
+async fn pays_at_head(fake: &FakeChain) -> bool {
+    let ours = fake.client(Hotkey::from_public_key(VALIDATOR));
+    let head = ours.head().await.unwrap().block;
+    let stored = ours.weights_at(NETUID, Uid::new(1), head).await.unwrap();
+    stored.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_b_a_read_back_from_a_node_one_write_behind_is_not_a_mismatch() {
+    // Mainnet 5 Dec 17:32: the audited row landed and was stored as sent, but the read-back hit
+    // a node behind the entrypoint's load balancer, read the burn row, and the signer owed the
+    // burn back just before the boundary that would have paid the row.
+    let Some(db) = TestDb::new("mode_b_stale_read_back").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    let mut p = primary(&db, &fake, Faults::default());
+    p.tick().await.unwrap();
+    db.settle(1, &[(1, 1_000)]).await;
+    fake.advance(fake.blocks_to_epoch());
+    p.tick().await.unwrap(); // the boundary: burn, close, audit, plan
+    let mut landed = false;
+    while fake.blocks_to_epoch() > 2 {
+        fake.stale_weight_reads(1); // a head read of the row answers one write behind
+        let _ = p.tick().await;
+        if pays_at_head(&fake).await {
+            landed = true;
+            break;
+        }
+        fake.advance(1);
+    }
+    assert!(landed, "the row was sent");
+    fake.stale_weight_reads(0);
+    while fake.blocks_to_epoch() > 1 {
+        let _ = p.tick().await;
+        fake.advance(1);
+    }
+    assert!(pays_at_head(&fake).await, "the row still stands at the boundary");
+    db.finish().await;
+}

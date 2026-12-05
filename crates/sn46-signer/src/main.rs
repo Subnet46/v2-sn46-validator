@@ -260,7 +260,7 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
 }
 
 async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Stop> {
-    use sn46_signer::watchdog::{Watch, watch};
+    use sn46_signer::watchdog::{Watch, watch_with};
     let deploy = deployment(file)?;
     let config = deploy.epoch_config().map_err(|e| Stop::config(format!("{file}: {e}")))?;
     let pair = hotkey_pair(&deploy)?;
@@ -269,8 +269,9 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     check_hotkey(&chain, config.netuid, &ours, &config.validator).await?;
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &ours).await?;
     let mut outages = 0u32;
+    let mut known = None;
     loop {
-        let looked = watch(&chain, config.netuid, config.burn_uid, &ours).await;
+        let looked = watch_with(&chain, config.netuid, config.burn_uid, &ours, &mut known).await;
         outages = if matches!(looked, Err(sn46_chain::ClientError::Unavailable)) {
             outages.saturating_add(1)
         } else {

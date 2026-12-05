@@ -55,15 +55,47 @@ pub async fn watch<C: ChainClient>(
     burn_uid: Uid,
     ours: &Hotkey,
 ) -> Result<Watch, ClientError> {
+    watch_with(chain, netuid, burn_uid, ours, &mut None).await
+}
+
+/// As `watch`, with our UID remembered between checks in `known` together with the epoch (its
+/// `LastEpochBlock`) in which it was last checked against the metagraph. The metagraph (hundreds
+/// of requests, against a public node's per-client work budget: control, 5 Dec) is read when no
+/// UID is known, once per epoch near its end before liveness is judged (a UID recycled to another
+/// validator must not pass for our primary: Codex), and before a burn.
+pub async fn watch_with<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    burn_uid: Uid,
+    ours: &Hotkey,
+    known: &mut Option<(Uid, Block)>,
+) -> Result<Watch, ClientError> {
     let head = chain.tip().await?.block;
     let params = chain.subnet_at(netuid, head).await?;
-    let graph = chain.metagraph(netuid).await?;
-    let us = graph.uid_of(ours).ok_or(ClientError::NoNeuron)?;
-    let last = chain.last_update(netuid, us).await?;
-    let seen = head.get().saturating_sub(last.get());
     let remaining = blocks_to_boundary(head.get(), params.last_epoch_block.get(), params.tempo);
     let near_end = remaining <= margin(params.tempo);
+    let epoch = params.last_epoch_block;
+    // `checked` is the epoch whose near-end window last confirmed the UID; a UID first learnt
+    // early in an epoch is confirmed again near its end (Codex pass 2).
+    let us = match *known {
+        Some((us, checked)) if !near_end || checked == epoch => us,
+        _ => {
+            let us = chain.metagraph(netuid).await?.uid_of(ours).ok_or(ClientError::NoNeuron)?;
+            let checked = if near_end { epoch } else { Block::new(0) };
+            *known = Some((us, checked));
+            us
+        }
+    };
+    let last = chain.last_update(netuid, us).await?;
+    let seen = head.get().saturating_sub(last.get());
     if !near_end || primary_alive(chain, netuid, ours, &params, last).await? {
+        return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
+    }
+    let graph = chain.metagraph(netuid).await?;
+    let now_us = graph.uid_of(ours).ok_or(ClientError::NoNeuron)?;
+    if now_us != us {
+        // Our UID moved: judge again with the right `LastUpdate` at the next check.
+        *known = Some((now_us, epoch));
         return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
     }
     let burn = WeightRow::all_burn(params.mode, burn_uid);

@@ -62,7 +62,7 @@ pub async fn set_and_read_back<C: ChainClient>(
     // write of unknown outcome costs the next row (release review P0).
     rate_limit_open(chain, netuid, submitter).await?;
     let landed = chain.set_weights(netuid, row).await?;
-    let mut stored = chain.weights(netuid, submitter).await?;
+    let mut stored = stored_at(chain, netuid, submitter, landed.block).await?;
     if corrupt {
         corrupt_first(&mut stored);
     }
@@ -71,6 +71,32 @@ pub async fn set_and_read_back<C: ChainClient>(
         Ok(()) => ReadBack::Matched(landed),
         Err(_) => ReadBack::Mismatch(landed),
     })
+}
+
+/// Tries of a read-back at the block a write landed in, and the pause between them.
+const READ_BACK_TRIES: u32 = 5;
+const READ_BACK_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Our row as stored in the block the write landed in, not at the head: finney's entrypoint is
+/// load-balanced and a node one block behind answered the row before ours (mainnet 5 Dec 17:32,
+/// a false mismatch that took the paying row back to burn). A node that does not have the block
+/// yet is asked again; still none answers, the outcome is unknown (`Unavailable`), never a
+/// mismatch.
+async fn stored_at<C: ChainClient>(
+    chain: &C,
+    netuid: Netuid,
+    submitter: Uid,
+    block: Block,
+) -> Result<Vec<(Uid, u16)>, ClientError> {
+    let mut tries = 0u32;
+    loop {
+        match chain.weights_at(netuid, submitter, block).await {
+            Ok(row) => return Ok(row),
+            Err(e) if tries.saturating_add(1) >= READ_BACK_TRIES => return Err(e),
+            Err(_) => tries = tries.saturating_add(1),
+        }
+        tokio::time::sleep(READ_BACK_PAUSE).await;
+    }
 }
 
 /// Mode B: stores the burn row and checks it landed. An error means the chain keeps whatever it
