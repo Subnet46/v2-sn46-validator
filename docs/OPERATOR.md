@@ -98,7 +98,7 @@ field is an error.
 | `hotkey_uri_file` | `/etc/sn46/hotkey.uri` (signer and watchdog) |
 | `audit_bin` | `/usr/local/bin/sn46-audit`: the auditor the signer runs once per epoch |
 | `audit_config` | `/etc/sn46/audit.toml` |
-| `chain_checks` | `strict`: the node's metadata must match what this release was built for. Leave it; `localnet` is for our test chains and a release build refuses it |
+| `chain_checks` | `strict`: every runtime item the validator reads or writes must be as this release knows it; chain upgrades that leave them alone need nothing. Leave it; `localnet` is for our test chains and a release build refuses it |
 
 ## 5. Start, logs and health
 
@@ -128,7 +128,7 @@ what. Fix it, then `sudo systemctl restart sn46-signer`. The usual ones:
   permissions (the files must be readable by `sn46`);
 - `hotkey_uri_file holds the hotkey X, but validator_hotkey is Y`: the two do not match;
 - `is not registered on netuid 46`, `has no validator permit`: register or stake, then restart;
-- `runtime is spec N ...`: the chain upgraded; update the validator (section 6).
+- `runtime spec N changed <item> ...`: a chain upgrade changed something the validator uses; update the validator (section 6) once a release for that runtime is out.
 
 Healthy means `systemctl is-active sn46-signer` answers `active` and the journal shows `weights
 set` once per epoch (360 blocks, about 72 minutes, on mainnet).

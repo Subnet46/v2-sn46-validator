@@ -182,7 +182,7 @@ fn neuron(uid: u16, hotkey: [u8; 32], coldkey: [u8; 32], stake: u64, permit: boo
 /// UID 0 the owner's (the burn UID), UID 1 our validator (stake leader), UID 5 the miner.
 pub fn chain(mode: ConsensusMode, commit_reveal: bool) -> FakeChain {
     FakeChain::new(FakeSubnet {
-        runtime: Runtime { spec_version: 497, metadata_hash: [7; 32] },
+        runtime: Runtime { spec_version: 497 },
         params: SubnetParams {
             netuid: NETUID,
             tempo: 40,

@@ -242,6 +242,9 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     let mut outages = 0u32;
     loop {
         if let Err(e) = primary.tick().await {
+            if let Some(what) = e.runtime_changed() {
+                log.log(now(), &EpochEvent::ChainSettingChanged { what });
+            }
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             log.log(now(), &EpochEvent::ChainUnavailable { detail });
             outages = if e.is_outage() { outages.saturating_add(1) } else { 0 };
@@ -299,6 +302,9 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
                 }
             }
             Err(e) => {
+                if let sn46_chain::ClientError::RuntimeMismatch { item, .. } = e {
+                    log.log(now(), &EpochEvent::ChainSettingChanged { what: item });
+                }
                 let detail = sn46_log::Detail::from_untrusted(&e.to_string());
                 log.log(now(), &EpochEvent::ChainUnavailable { detail });
             }
@@ -324,7 +330,7 @@ async fn connect_chain(
     let stop = |url: &str, e: sn46_chain::ClientError| match e {
         sn46_chain::ClientError::Unavailable => Stop::later(format!("chain: no answer from {url}")),
         sn46_chain::ClientError::RuntimeMismatch { .. } => Stop::config(format!(
-            "chain {url}: {e}; install the release made for it (re-run the installer)"
+            "chain {url}: {e}; install a release made for this runtime (re-run the installer)"
         )),
         _ => Stop::config(format!("chain {url}: {e}")),
     };
