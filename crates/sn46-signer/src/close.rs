@@ -2,9 +2,10 @@
 //! settlement up to it is committed, C2), the facts, the summary, its signature, stored.
 
 use sn46_chain::ChainClient;
-use sn46_epoch::close::{CloseFacts, gather};
+use sn46_epoch::close::{CloseFacts, Closing, gather};
 use sn46_epoch::key_of;
 use sn46_epoch::store::StoredSummary;
+use sn46_epoch::view::PoolPrice;
 use sn46_hop::signed::{sign_summary, summary_hash};
 use sn46_payout::summary::{Standing, build_summary};
 use sn46_types::epoch::{EpochSummary, WeightRow};
@@ -23,11 +24,13 @@ pub struct Closed {
     pub standings: Vec<Standing>,
 }
 
-/// Closes `claim`. Run again for the same epoch (a restart), it rebuilds the same summary from
-/// the recorded watermark and refuses if another one is stored.
+/// Closes `claim`, its pool valued at `price`. Run again for the same epoch (a restart), it
+/// rebuilds the same summary from the recorded watermark and the stored summary's own price, and
+/// refuses if another one is stored.
 pub async fn close_epoch<C: ChainClient>(
     signer: &Signer<C>,
     claim: EpochId,
+    price: PoolPrice,
     now_ms: u64,
 ) -> Result<Closed, SignerError> {
     let Signer { ledger, store, chain, config, key, .. } = signer;
@@ -35,7 +38,16 @@ pub async fn close_epoch<C: ChainClient>(
     let watermark = ledger.epoch_watermark().await?;
     let to_seq = store.record_watermark(epoch_key, watermark, now_ms).await?;
     debug_assert!(to_seq <= watermark, "a recorded watermark never runs ahead of the ledger");
-    let facts = gather(store, chain, config, claim, to_seq).await?;
+    let price = match store.summary_at(epoch_key).await? {
+        Some(kept) => PoolPrice::UnitsPerAlpha(
+            EpochSummary::parse(&kept.bytes)
+                .map_err(|_| SignerError::Ledger("a stored summary does not parse".into()))?
+                .pool
+                .units_per_alpha(),
+        ),
+        None => price,
+    };
+    let facts = gather(store, chain, config, Closing { claim, to_seq, price }).await?;
     let built = build_summary(&facts.context(), facts.miners.clone())?;
     let stored = StoredSummary {
         key: epoch_key,

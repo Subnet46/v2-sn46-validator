@@ -27,7 +27,9 @@ impl Auditor for InProcess<'_> {
         let s = self.signer;
         let pubkey = s.key.public_key();
         let mut outcome =
-            audit_epoch(&self.store, &s.chain, &s.config, key, &pubkey).await.unwrap();
+            audit_epoch(&self.store, &s.chain, &s.config, key, common::expected(&pubkey))
+                .await
+                .unwrap();
         if force_fail {
             outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
         }
@@ -76,12 +78,14 @@ async fn a_closed_epoch_audited_ok_sends_its_row_and_a_forced_failure_sends_burn
     db.settle(1, &[(1, 1_000)]).await;
     fake.advance(fake.blocks_to_epoch());
     let s = signer(&db, fake.client(Hotkey::from_public_key(VALIDATOR)));
-    let closed = close_epoch(&s, last_epoch(&fake).await, 1).await.unwrap();
+    let closed = close_epoch(&s, last_epoch(&fake).await, common::PRICE, 1).await.unwrap();
     assert_eq!(closed.summary.miners.len(), 1);
     assert!(closed.row.weight_of(sn46_types::ids::Uid::new(5)) > 0, "the miner is weighted");
-    // Closing again (a restart) rebuilds the same summary.
-    let again = close_epoch(&s, last_epoch(&fake).await, 2).await.unwrap();
+    // Closing again (a restart) rebuilds the same summary, at its own price whatever the quote.
+    let moved = sn46_epoch::view::PoolPrice::TaoUsdCents(common::TAO_CENTS * 2);
+    let again = close_epoch(&s, last_epoch(&fake).await, moved, 2).await.unwrap();
     assert_eq!(again.stored.hash, closed.stored.hash);
+    assert_eq!(again.summary.pool.units_per_alpha(), common::UNITS_PER_ALPHA);
     let auditor = InProcess { signer: &s, store: db.audit_store.clone() };
     auditor.audit(closed.stored.key, false).await.unwrap();
     let ok =
@@ -107,7 +111,7 @@ async fn under_half_the_validating_stake_mode_a_sends_only_burn() {
     fake.advance(fake.blocks_to_epoch());
     // A second validator with more stake than ours.
     let s = signer(&db, fake.client(Hotkey::from_public_key(VALIDATOR)));
-    let closed = close_epoch(&s, last_epoch(&fake).await, 1).await.unwrap();
+    let closed = close_epoch(&s, last_epoch(&fake).await, common::PRICE, 1).await.unwrap();
     let graph = s.chain.metagraph(common::NETUID).await.unwrap();
     assert_eq!(sn46_signer::gate::stake_share_permille(&graph, &s.hotkey), 1_000);
     assert_eq!(gate_plan(&s, &closed.row, true).await, Plan::Real(closed.row.clone()));
@@ -143,7 +147,7 @@ async fn a_uid_recycled_after_the_audit_is_not_paid() {
     db.settle(1, &[(1, 1_000)]).await;
     fake.advance(fake.blocks_to_epoch());
     let s = signer(&db, fake.client(Hotkey::from_public_key(VALIDATOR)));
-    let closed = close_epoch(&s, last_epoch(&fake).await, 1).await.unwrap();
+    let closed = close_epoch(&s, last_epoch(&fake).await, common::PRICE, 1).await.unwrap();
     let mut graph = s.chain.metagraph(common::NETUID).await.unwrap();
     for n in &mut graph.neurons {
         if n.uid == sn46_types::ids::Uid::new(5) {
@@ -179,7 +183,7 @@ async fn work_under_an_orphan_watermark_is_still_claimed_by_the_next_close() {
     db.store.record_watermark(sn46_epoch::key_of(&orphan).unwrap(), mark, 1).await.unwrap();
     fake.advance(fake.blocks_to_epoch());
     let s = signer(&db, fake.client(Hotkey::from_public_key(VALIDATOR)));
-    let closed = close_epoch(&s, last_epoch(&fake).await, 1).await.unwrap();
+    let closed = close_epoch(&s, last_epoch(&fake).await, common::PRICE, 1).await.unwrap();
     let line = closed.summary.miners.first().expect("the orphaned work is claimed");
     assert_eq!(line.claim.units().get(), 1_000);
     db.finish().await;

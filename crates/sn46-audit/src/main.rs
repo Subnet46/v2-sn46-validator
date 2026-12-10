@@ -6,7 +6,8 @@
 use std::io::Write as _;
 use std::process::ExitCode;
 
-use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict};
+use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, TaoQuotes};
+use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict};
 use sn46_chain::live::LiveChain;
 use sn46_epoch::deploy::{Deployment, hex32};
 use sn46_epoch::store::Store;
@@ -93,8 +94,11 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
     let chain = connect_chain(&deploy, pair, log).await?;
     let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;
     let hash = stored.as_ref().map_or([0; 32], |s| s.hash);
+    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
+    let quotes = TaoQuotes::new(url).map_err(|e| e.to_string())?;
+    let expected = Expected { signer: &signer, tao_usd_cents: quotes.audit_cents().await };
     let mut outcome =
-        audit_epoch(&store, &chain, &config, key, &signer).await.map_err(|e| e.to_string())?;
+        audit_epoch(&store, &chain, &config, key, expected).await.map_err(|e| e.to_string())?;
     if force_fail {
         outcome = Outcome::Fail { why: "forced", detail: "forced by --force-fail (dev)".into() };
     }

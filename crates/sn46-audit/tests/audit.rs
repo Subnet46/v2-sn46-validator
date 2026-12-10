@@ -23,7 +23,9 @@ async fn an_honest_close_is_audited_ok_and_the_signed_verdict_lets_the_row_out()
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), stored.key, &signer).await.unwrap();
+        audit_epoch(&db.audit_store, &client, &config(), stored.key, common::expected(&signer))
+            .await
+            .unwrap();
     assert_eq!(outcome, Outcome::Ok { lines: 1 });
     let verdict = record_verdict(
         &db.audit_store,
@@ -54,7 +56,9 @@ async fn a_summary_the_ledger_does_not_give_or_the_signer_did_not_sign_fails() {
     // Signed by another key: refused before anything is read.
     let stranger = sn46_hop::crypto::SigningKey::from_seed(&[99; 32]).unwrap().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), honest.key, &stranger).await.unwrap();
+        audit_epoch(&db.audit_store, &client, &config(), honest.key, common::expected(&stranger))
+            .await
+            .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "signature", .. }), "{outcome:?}");
     // A summary claiming more than the ledger holds, properly signed, stored for the next epoch.
     fake.advance(fake.blocks_to_epoch());
@@ -80,7 +84,9 @@ async fn a_summary_the_ledger_does_not_give_or_the_signer_did_not_sign_fails() {
     db.sql(&format!("DELETE FROM validator.summaries WHERE epoch = {}", forged.key)).await.unwrap();
     db.store.store_summary(&forged).await.unwrap();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), forged.key, &signer).await.unwrap();
+        audit_epoch(&db.audit_store, &client, &config(), forged.key, common::expected(&signer))
+            .await
+            .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "recomputed", .. }), "{outcome:?}");
     let _ = client.head().await.unwrap();
     db.finish().await;
@@ -107,7 +113,9 @@ async fn a_carried_balance_the_credits_do_not_leave_fails_the_next_audit() {
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), next.key, &signer).await.unwrap();
+        audit_epoch(&db.audit_store, &client, &config(), next.key, common::expected(&signer))
+            .await
+            .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "previous settlement", .. }), "{outcome:?}");
     db.finish().await;
 }
@@ -204,10 +212,39 @@ async fn audit_on_card(
     let stored = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
-    let outcome = audit_epoch(&db.audit_store, &client, &config(), stored.key, &signer).await;
+    let outcome =
+        audit_epoch(&db.audit_store, &client, &config(), stored.key, common::expected(&signer))
+            .await;
     db.finish().await;
     match outcome.unwrap() {
         Outcome::Ok { .. } => Some(Ok(())),
         Outcome::Fail { why, .. } => Some(Err(why)),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pool_is_valued_at_the_moving_price_and_the_auditor_checks_it_against_its_quote() {
+    let Some(db) = TestDb::new("the_pool_is_valued_at_the_moving_price").await else { return };
+    let fake = chain(ConsensusMode::Null, false);
+    db.settle(1, &[(1, 1_000)]).await;
+    // The moving price doubles before the epoch ends: the close values alpha twice as high.
+    fake.set_moving_price(common::MOVING_PRICE_BITS * 2);
+    fake.advance(fake.blocks_to_epoch());
+    let stored = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
+    let summary = EpochSummary::parse(&stored.bytes).unwrap();
+    assert_eq!(summary.pool.units_per_alpha(), common::UNITS_PER_ALPHA * 2);
+    let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
+    let signer = signer_key().public_key();
+    let config = config();
+    let audit = |cents| {
+        let expected = sn46_audit::Expected { signer: &signer, tao_usd_cents: cents };
+        audit_epoch(&db.audit_store, &client, &config, stored.key, expected)
+    };
+    assert_eq!(audit(Some(common::TAO_CENTS)).await.unwrap(), Outcome::Ok { lines: 1 });
+    // A quote twice the signer's, or none at all: the price is not checked, the audit fails.
+    for cents in [Some(common::TAO_CENTS * 2), None] {
+        let outcome = audit(cents).await.unwrap();
+        assert!(matches!(outcome, Outcome::Fail { why: "price", .. }), "{cents:?}: {outcome:?}");
+    }
+    db.finish().await;
 }

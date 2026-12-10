@@ -20,6 +20,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
+use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, QuoteCache, TaoQuotes};
 use sn46_chain::live::LiveChain;
 use sn46_epoch::deploy::{Deployment, hex32};
 use sn46_epoch::store::Store;
@@ -238,7 +239,10 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
     let signer = Signer { ledger, store, chain, config, key, auditor: auditor_key, hotkey };
-    let mut primary = Primary::new(signer, auditor, faults, log.clone());
+    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
+    let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
+    let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
+    let mut primary = Primary::new(signer, auditor, faults, price, log.clone());
     let mut outages = 0u32;
     loop {
         if let Err(e) = primary.tick().await {

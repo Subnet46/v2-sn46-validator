@@ -23,12 +23,22 @@ sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "64
 # ADR 0020).
 sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "e1f3e0115690c6bfb499dab8bb8feda8c2197acc" }
-sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "4354c897579f38dd2394a4028469a7fecee5bebd" }
-sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "d4220530cbee8b3b60fff2d75a95f14d31077657" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "ed16a906fee5308047593f1c83108680232f8d60" }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "d7d206822df6820417716ec45996feff46f0fec2" }
 # The chain client signs nothing for the auditor, but is built with a keypair.
 subxt-signer = { version = "0.51", features = ["sr25519"] }
-# The runtime the chain and ledger clients run on.
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# The runtime the chain and ledger clients run on; `time` for the TAO price ask's deadline.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+# The TAO/USD quote over HTTPS (`price`): the miner's client stack, aws-lc-rs and webpki roots.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1"
+http-body-util = "0.1"
+bytes = "1"
+# The quote's answer, `{"bittensor":{"usd":...}}`.
+serde_json = "1"
 # The deployment file.
 toml = "0.9"
 serde = { version = "1", features = ["derive"] }
