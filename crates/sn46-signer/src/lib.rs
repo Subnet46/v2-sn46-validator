@@ -71,10 +71,37 @@ impl SignerError {
                 | Self::Epoch(sn46_epoch::EpochError::Chain(sn46_chain::ClientError::Unavailable))
         )
     }
+
+    /// The item a runtime upgrade changed that the client uses: every read and write is refused
+    /// until a release made for the new runtime is installed (`sn46_chain::live::USED`).
+    pub const fn runtime_changed(&self) -> Option<&'static str> {
+        match self {
+            Self::Chain(sn46_chain::ClientError::RuntimeMismatch { item, .. })
+            | Self::Epoch(sn46_epoch::EpochError::Chain(
+                sn46_chain::ClientError::RuntimeMismatch { item, .. },
+            )) => Some(item),
+            _ => None,
+        }
+    }
 }
 
 impl From<sn46_ledger::LedgerError> for SignerError {
     fn from(e: sn46_ledger::LedgerError) -> Self {
         Self::Ledger(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sn46_chain::ClientError;
+
+    #[test]
+    fn a_runtime_that_changed_an_item_we_use_is_named_however_deep_the_refusal() {
+        let changed = ClientError::RuntimeMismatch { got: 502, item: "Weights" };
+        assert_eq!(SignerError::Chain(changed.clone()).runtime_changed(), Some("Weights"));
+        let deep = SignerError::Epoch(sn46_epoch::EpochError::Chain(changed));
+        assert_eq!(deep.runtime_changed(), Some("Weights"));
+        assert_eq!(SignerError::Chain(ClientError::Unavailable).runtime_changed(), None);
     }
 }

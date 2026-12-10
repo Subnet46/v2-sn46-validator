@@ -23,8 +23,8 @@ sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "64
 # ADR 0020).
 sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "e1f3e0115690c6bfb499dab8bb8feda8c2197acc" }
-sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "5d66e23edf989f6ad6e62c1196a03bcec9118560" }
-sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b3e3bf144e7055d7bad9c510c741f868c4d36bb9" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "4354c897579f38dd2394a4028469a7fecee5bebd" }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "d4220530cbee8b3b60fff2d75a95f14d31077657" }
 # The chain client signs nothing for the auditor, but is built with a keypair.
 subxt-signer = { version = "0.51", features = ["sr25519"] }
 # The runtime the chain and ledger clients run on.
