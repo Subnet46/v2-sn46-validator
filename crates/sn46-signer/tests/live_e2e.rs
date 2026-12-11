@@ -84,7 +84,6 @@ impl Env {
             network: Network::Local,
             netuid: self.netuid(),
             burn_uid: Uid::new(burn),
-            units_per_alpha: 1_000_000,
             validator: self.hotkey("validator"),
         }
     }
@@ -100,7 +99,9 @@ impl Auditor for InProcess {
     async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
         let signer = signer_key().public_key();
         let mut outcome =
-            audit_epoch(&self.store, &self.chain, &self.config, key, &signer).await.unwrap();
+            audit_epoch(&self.store, &self.chain, &self.config, key, common::expected(&signer))
+                .await
+                .unwrap();
         if force_fail {
             outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
         }
@@ -110,6 +111,16 @@ impl Auditor for InProcess {
             .unwrap();
         Ok(())
     }
+}
+
+/// How many times the pool is worth more here than at the price the claims below were sized for
+/// (`common::UNITS_PER_ALPHA`): the test quote is a cent, the chain's moving price is its own, so
+/// every claim is scaled by it to keep its share of the pool (and the miner's weight) the same.
+async fn claim_scale(chain: &LiveChain, e: &Env) -> u64 {
+    let head = chain.head().await.unwrap().block;
+    let bits = chain.moving_price_at(e.netuid(), head).await.unwrap();
+    let units = sn46_epoch::view::units_per_alpha_from(bits, common::TAO_CENTS).unwrap();
+    (units / common::UNITS_PER_ALPHA).max(1)
 }
 
 fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecord {
@@ -122,9 +133,9 @@ fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecor
         expected_cached: 0,
         request: RequestId::from_random(request),
         caller: Caller { customer: CustomerId::new(1), key: KeyId::new(1) },
-        held: charge(2_000),
-        priced: charge(1_500),
-        charged: charge(1_500),
+        held: charge(owed * 2),
+        priced: charge(owed * 3 / 2),
+        charged: charge(owed * 3 / 2),
         shortfall: charge(0),
         owed: Amount::new(Units::new(owed)),
         parts: [
@@ -200,6 +211,7 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
     let chain = LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap();
     let tempo = u64::from(chain.subnet(e.netuid()).await.unwrap().tempo);
     let epoch = Duration::from_secs(tempo.saturating_mul(13));
+    let scale = claim_scale(&chain, &e).await;
     let auditor = InProcess {
         store: db.audit_store.clone(),
         chain: LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap(),
@@ -215,11 +227,11 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
         hotkey: e.hotkey("validator"),
     };
     let (log, _w) = Logger::start(std::io::stdout(), Level::Info, 1_000).unwrap();
-    let mut p = Primary::new(signer, auditor, Faults::default(), log);
+    let mut p = Primary::new(signer, auditor, Faults::default(), common::quote(), log);
     p.tick().await.unwrap();
     let (m1, m1_hot) = (e.uid("m1"), e.hotkey("m1"));
     let batch: Vec<_> = (0..3u64)
-        .map(|i| (Seq::new(i + 1), record(u128::from(i) + 1, 1_000, m1, m1_hot)))
+        .map(|i| (Seq::new(i + 1), record(u128::from(i) + 1, 1_000 * scale, m1, m1_hot)))
         .collect();
     db.ledger.settle_batch(&batch, UnixMillis::new(common::NOW)).await.unwrap();
     // Boundary 1 closes the work; boundary 2 pays it and settles.
@@ -235,7 +247,7 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
     p.faults.force_fail_audit = true;
     db.ledger
         .settle_batch(
-            &[(Seq::new(10), record(10, 1_000, m1, m1_hot))],
+            &[(Seq::new(10), record(10, 1_000 * scale, m1, m1_hot))],
             UnixMillis::new(common::NOW),
         )
         .await
@@ -267,7 +279,7 @@ async fn primary_for(e: &Env, db: &TestDb) -> Primary<LiveChain, InProcess> {
         hotkey: e.hotkey("validator"),
     };
     let (log, _w) = Logger::start(std::io::stdout(), Level::Info, 1_000).unwrap();
-    Primary::new(signer, auditor, Faults::default(), log)
+    Primary::new(signer, auditor, Faults::default(), common::quote(), log)
 }
 
 /// What the paying epoch did, read back from the chain and printed as one evidence line.
@@ -340,6 +352,7 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     );
     let epoch = Duration::from_secs(tempo.saturating_mul(13));
     let mut p = primary_for(&e, &db).await;
+    let scale = claim_scale(&p.signer.chain, &e).await;
     p.tick().await.unwrap();
     let start = p.signer.store.summary_before(i64::MAX).await.unwrap().map_or(i64::MIN, |s| s.key);
     let ours = e.uid("validator");
@@ -348,7 +361,10 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     let mut batch = Vec::new();
     for (i, (name, owed)) in [("m1", 1_000u64), ("m2", 1_500)].iter().cycle().take(6).enumerate() {
         let seq = u64::try_from(i).unwrap() + 1;
-        batch.push((Seq::new(seq), record(u128::from(seq), *owed, e.uid(name), e.hotkey(name))));
+        batch.push((
+            Seq::new(seq),
+            record(u128::from(seq), owed * scale, e.uid(name), e.hotkey(name)),
+        ));
     }
     db.ledger.settle_batch(&batch, UnixMillis::new(common::NOW)).await.unwrap();
     run_epochs(&mut p, 2, epoch * 3).await;
@@ -372,9 +388,12 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     let (credits, alpha) = evidence(&p, &e, key).await;
     let rows = p.signer.store.payout_rows(key).await.unwrap();
     let settled_key = key;
+    // Credited at the price the summary was signed with: the moving price times the quote.
+    let summary = p.signer.store.summary_at(key).await.unwrap().unwrap();
+    let price = sn46_types::epoch::EpochSummary::parse(&summary.bytes).unwrap().pool;
     for (hotkey, rao) in &credits {
         let (_, row) = rows.iter().find(|(_, r)| r.hotkey == *hotkey).unwrap();
-        let units = sn46_payout::chain::value(*rao, e.config().units_per_alpha);
+        let units = sn46_payout::chain::value(*rao, price.units_per_alpha());
         assert_eq!(row.credited, units, "settled at the row's share");
         assert!(*rao > 0, "the row paid {hotkey}");
     }
@@ -385,7 +404,7 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     // The next close audits this settlement (`verify_previous`): its verdict must be ok.
     db.ledger
         .settle_batch(
-            &[(Seq::new(20), record(20, 1_000, e.uid("m1"), e.hotkey("m1")))],
+            &[(Seq::new(20), record(20, 1_000 * scale, e.uid("m1"), e.hotkey("m1")))],
             UnixMillis::new(common::NOW),
         )
         .await

@@ -81,7 +81,8 @@ sudoedit /etc/sn46/signer.toml /etc/sn46/audit.toml
 ```
 
 Both files have the same fields; `audit.toml` leaves out the last four of the table. An unknown
-field is an error.
+field is an error: a file from an older release that still has `units_per_alpha` is refused at
+start, so delete that line when you upgrade.
 
 | field | value |
 |---|---|
@@ -90,7 +91,8 @@ field is an error.
 | `network` | `finney` (mainnet); `test` and `local` exist for our test chains |
 | `netuid` | `46` |
 | `burn_uid` | `238`: the UID that receives the weight the burn row gives. It must be a UID the chain burns: the subnet owner hotkey's, or another hotkey of the owner's coldkey. On SN46 that is the validator's own UID 238, which is allowed only because its hotkey is `SubnetOwnerHotkey[46]` (the chain keeps the owner's self-weight and burns it). Any other UID is refused at start with exit 78 |
-| `units_per_alpha` | `1000000000` (ledger units per alpha); keep the example's value unless we tell you otherwise |
+| `tao_price_url` | leave it out: CoinGecko's TAO/USD price. The pool is valued at the chain's moving alpha price (`SubnetMovingPrice`) times this quote; the auditor asks for its own and fails a summary priced more than 5% away. The host needs outbound HTTPS to it |
+| `tao_usd_fallback_cents` | `signer.toml` only, optional: the TAO/USD quote in cents until the first one arrives. Without it, closes fail (burn row) until the price source answers |
 | `validator_hotkey` | your validator hotkey's ss58 address; it must be the hotkey in `hotkey.uri` |
 | `signer_public_key` | what `--new-key signer.key` printed |
 | `auditor_public_key` | what `--new-key auditor.key` printed |

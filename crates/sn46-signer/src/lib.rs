@@ -57,6 +57,8 @@ pub enum SignerError {
     OtherSummaryStored,
     #[error("settle: {0}")]
     Settle(#[from] sn46_payout::summary::SettleError),
+    #[error("price: {0}")]
+    Price(#[from] sn46_audit::price::PriceError),
 }
 
 impl SignerError {

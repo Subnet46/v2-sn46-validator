@@ -12,10 +12,11 @@
 
 use std::sync::Arc;
 
+use sn46_audit::price::QuoteCache;
 use sn46_chain::{
     ChainClient, ClientError, Committed, Landed, Metagraph, Refusal, commit_for_next_boundary,
 };
-use sn46_epoch::view::{paying_boundary, payout_metagraph};
+use sn46_epoch::view::{PoolPrice, paying_boundary, payout_metagraph};
 use sn46_epoch::{epoch_between, key_of};
 use sn46_log::events::EpochEvent;
 use sn46_log::sink::Logger;
@@ -60,6 +61,8 @@ pub struct Primary<C, A> {
     pub signer: Signer<C>,
     pub auditor: A,
     pub faults: Faults,
+    /// The TAO/USD quote a fresh close values its pool at.
+    pub price: QuoteCache,
     log: Arc<Logger>,
     last_epoch: Option<Block>,
     recovered: bool,
@@ -123,11 +126,18 @@ const fn too_fast(e: &SignerError) -> bool {
 }
 
 impl<C: ChainClient, A: Auditor> Primary<C, A> {
-    pub fn new(signer: Signer<C>, auditor: A, faults: Faults, log: Arc<Logger>) -> Self {
+    pub fn new(
+        signer: Signer<C>,
+        auditor: A,
+        faults: Faults,
+        price: QuoteCache,
+        log: Arc<Logger>,
+    ) -> Self {
         Self {
             signer,
             auditor,
             faults,
+            price,
             log,
             last_epoch: None,
             recovered: false,
@@ -304,7 +314,9 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
             let summary = EpochSummary::parse(&latest.bytes)
                 .map_err(|_| SignerError::Ledger("a stored summary does not parse".into()))?;
             if !summary.miners.is_empty() && !store.settled(latest.key).await? {
-                let closed = close_epoch(&self.signer, summary.claim_epoch, now().get()).await?;
+                let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
+                let closed =
+                    close_epoch(&self.signer, summary.claim_epoch, price, now().get()).await?;
                 if closed.stored.hash != latest.hash {
                     return Err(SignerError::OtherSummaryStored);
                 }
@@ -345,7 +357,9 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let config = self.signer.config;
         let claim = epoch_between(config.network, config.netuid, previous, epoch)
             .ok_or(SignerError::Ledger("an epoch of no blocks".into()))?;
-        let closed = close_epoch(&self.signer, claim, now().get()).await?;
+        let cents = self.price.current(std::time::Instant::now()).await?;
+        let closed =
+            close_epoch(&self.signer, claim, PoolPrice::TaoUsdCents(cents), now().get()).await?;
         let total =
             closed.summary.miners.iter().fold(sn46_types::units::Owed::ZERO, |sum, l| {
                 sum.checked_add(l.claim).unwrap_or(sum)

@@ -30,7 +30,9 @@ impl Auditor for InProcess {
     async fn audit(&self, key: i64, force_fail: bool) -> Result<(), SignerError> {
         let signer = signer_key().public_key();
         let mut outcome =
-            audit_epoch(&self.store, &self.chain, &self.config, key, &signer).await.unwrap();
+            audit_epoch(&self.store, &self.chain, &self.config, key, common::expected(&signer))
+                .await
+                .unwrap();
         if force_fail {
             outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
         }
@@ -64,7 +66,7 @@ fn primary_with(
     };
     let (log, _writer) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
     let auditor = InProcess { store: db.audit_store.clone(), chain: client, config };
-    Primary::new(signer, auditor, faults, log)
+    Primary::new(signer, auditor, faults, common::quote(), log)
 }
 
 /// To the next boundary, ticking there; then through the rate limit, ticking.
@@ -157,7 +159,7 @@ async fn a_close_whose_audit_cannot_run_falls_back_to_the_burn_row() {
     let mut p = primary(&db, &fake, Faults::default());
     let signer = std::mem::replace(&mut p.signer, primary(&db, &fake, Faults::default()).signer);
     let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-    let mut broken = Primary::new(signer, Broken, Faults::default(), log);
+    let mut broken = Primary::new(signer, Broken, Faults::default(), common::quote(), log);
     db.settle(1, &[(1, 1_000)]).await;
     fake.advance(6);
     let _ = broken.tick().await;
@@ -279,7 +281,7 @@ async fn a_close_whose_audit_process_failed_is_still_settled_and_later_closes_go
         inner: InProcess { store: db.audit_store.clone(), chain: client, config: config() },
     };
     let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-    let mut p = Primary::new(base.signer, flaky, Faults::default(), log);
+    let mut p = Primary::new(base.signer, flaky, Faults::default(), common::quote(), log);
     p.tick().await.unwrap();
     db.settle(1, &[(1, 1_000)]).await;
     fake.advance(fake.blocks_to_epoch());
@@ -386,7 +388,7 @@ async fn a_staked_miner_is_credited_its_row_share_not_its_stake_dividend() {
     let line = *p.last_settlement().unwrap().lines.first().unwrap();
     let (_, delta, incentive) = paid(&fake).await;
     assert!(delta > incentive + 1_000_000_000, "the alpha change holds the dividend: {delta}");
-    let units = |rao: u64| sn46_payout::chain::value(rao, config().units_per_alpha);
+    let units = |rao: u64| sn46_payout::chain::value(rao, common::UNITS_PER_ALPHA);
     assert_eq!(line.credited, units(incentive), "credited is the row's share");
     assert!(units(delta).get() > 2_200 * 2, "the old reading would have credited the dividend");
     let step = 40_000_000 / 65_535;
@@ -448,7 +450,7 @@ async fn the_owner_hotkey_validator_burns_on_its_own_uid_and_pays_the_miner() {
     let emitted = client.miner_emission_at(NETUID, at).await.unwrap().unwrap();
     assert!(emitted[1] > 0, "the chain kept the owner's self-weight");
     assert_eq!(client.hotkey_alpha_at(NETUID, &ours, at).await.unwrap(), 0, "and burned it");
-    let units = |rao: u64| sn46_payout::chain::value(rao, config.units_per_alpha);
+    let units = |rao: u64| sn46_payout::chain::value(rao, common::UNITS_PER_ALPHA);
     assert_eq!(line.credited, units(incentive));
     assert_eq!(line.carried.claim.units().get(), 2_200);
     fake.advance(6);
@@ -583,7 +585,7 @@ async fn mode_b_a_restart_before_the_audit_writes_the_burn_before_auditing_then_
     fake.set_rate_limit(1_000); // neither the burn nor a row goes before the restart
     let signer = primary(&db, &fake, Faults::default()).signer;
     let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-    let mut first = Primary::new(signer, Broken, Faults::default(), log);
+    let mut first = Primary::new(signer, Broken, Faults::default(), common::quote(), log);
     let _ = first.tick().await;
     db.settle(1, &[(1, 1_000)]).await;
     fake.advance(fake.blocks_to_epoch());
@@ -595,7 +597,7 @@ async fn mode_b_a_restart_before_the_audit_writes_the_burn_before_auditing_then_
     let inner = InProcess { store: db.audit_store.clone(), chain: ours.clone(), config: config() };
     let auditor = BurnFirst { inner, burn_stood: burn_stood.clone() };
     let (log, _w) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-    let mut second = Primary::new(base.signer, auditor, Faults::default(), log);
+    let mut second = Primary::new(base.signer, auditor, Faults::default(), common::quote(), log);
     let mut landed = false;
     while fake.blocks_to_epoch() > 2 {
         let _ = second.tick().await;

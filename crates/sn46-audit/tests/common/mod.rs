@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sn46_chain::fake::{FakeChain, FakeSubnet};
 use sn46_chain::{Neuron, Runtime, SubnetParams};
-use sn46_epoch::close::{EpochConfig, gather};
+use sn46_epoch::close::{Closing, EpochConfig, gather};
 use sn46_epoch::store::{Store, StoredSummary};
+use sn46_epoch::view::PoolPrice;
 use sn46_epoch::{epoch_between, key_of};
 use sn46_hop::crypto::SigningKey;
 use sn46_hop::signed::{sign_summary, summary_hash};
@@ -35,6 +36,11 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 pub const NETUID: Netuid = Netuid::new(9);
 pub const NOW: u64 = 1_800_000_000_000;
 pub const MINER: [u8; 32] = [7; 32];
+/// The fake's moving alpha price (I96F32 bits, just over 0.01 TAO) and the TAO quote in cents:
+/// together `UNITS_PER_ALPHA`, the price every expectation here was written at.
+pub const MOVING_PRICE_BITS: u128 = 42_949_673;
+pub const TAO_CENTS: u64 = 1;
+pub const UNITS_PER_ALPHA: u64 = 1_000_000;
 pub const RATES: &str = r#"version = 1
 model = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 price = { prompt = 3300, cached = 66, completion = 13200 }
@@ -181,7 +187,7 @@ fn neuron(uid: u16, hotkey: [u8; 32], coldkey: [u8; 32], stake: u64, permit: boo
 
 /// UID 0 the owner's (the burn UID), UID 1 our validator (stake leader), UID 5 the miner.
 pub fn chain(mode: ConsensusMode, commit_reveal: bool) -> FakeChain {
-    FakeChain::new(FakeSubnet {
+    let fake = FakeChain::new(FakeSubnet {
         runtime: Runtime { spec_version: 497 },
         params: SubnetParams {
             netuid: NETUID,
@@ -201,7 +207,26 @@ pub fn chain(mode: ConsensusMode, commit_reveal: bool) -> FakeChain {
             neuron(5, MINER, [15; 32], 0, false),
         ],
         emission_per_block: 1_000_000_000,
-    })
+    });
+    fake.set_moving_price(MOVING_PRICE_BITS);
+    assert_eq!(
+        sn46_epoch::view::units_per_alpha_from(MOVING_PRICE_BITS, TAO_CENTS),
+        Some(UNITS_PER_ALPHA)
+    );
+    fake
+}
+
+/// A fresh close's price, as the signer's quote gives it.
+pub const PRICE: PoolPrice = PoolPrice::TaoUsdCents(TAO_CENTS);
+
+/// The signer's quote: the test cents, never asked for over the network.
+pub fn quote() -> sn46_audit::price::QuoteCache {
+    sn46_audit::price::QuoteCache::new(None, Some(TAO_CENTS))
+}
+
+/// What the auditor expects: the signer's key and the same quote the signer was given.
+pub fn expected(signer: &sn46_types::trust::PublicKey) -> sn46_audit::Expected<'_> {
+    sn46_audit::Expected { signer, tao_usd_cents: Some(TAO_CENTS) }
 }
 
 pub const VALIDATOR: [u8; 32] = [2; 32];
@@ -211,7 +236,6 @@ pub fn config() -> EpochConfig {
         network: Network::Local,
         netuid: NETUID,
         burn_uid: Uid::new(0),
-        units_per_alpha: 1_000_000,
         validator: Hotkey::from_public_key(VALIDATOR),
     }
 }
@@ -239,7 +263,8 @@ pub async fn close_like_the_signer(db: &TestDb, fake: &FakeChain, claim: EpochId
     let key = key_of(&claim).unwrap();
     let to_seq = db.ledger.epoch_watermark().await.unwrap();
     db.store.record_watermark(key, to_seq, NOW).await.unwrap();
-    let facts = gather(&db.store, &client, &config(), claim, to_seq).await.unwrap();
+    let closing = Closing { claim, to_seq, price: PRICE };
+    let facts = gather(&db.store, &client, &config(), closing).await.unwrap();
     let built = build_summary(&facts.context(), facts.miners.clone()).unwrap();
     let stored = StoredSummary {
         key,

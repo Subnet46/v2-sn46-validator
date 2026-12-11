@@ -3,14 +3,16 @@
 //! epoch it:
 //!
 //! 1. reads the signer's stored summary and checks the signer's signature and the hash;
-//! 2. gathers the close's facts itself (ledger rows inside the recorded watermarks, carried
+//! 2. checks the price the pool was valued at against the chain's moving alpha price times its own
+//!    TAO/USD quote, within `price::BAND_BP`;
+//! 3. gathers the close's facts itself (ledger rows inside the recorded watermarks, carried
 //!    balances, rate cards, the chain at the epoch block);
-//! 3. recomputes every settlement's owed inside the watermarks from its rate card, provider and
+//! 4. recomputes every settlement's owed inside the watermarks from its rate card, provider and
 //!    speed step (cost-plus, ADR 0003 addendum), then runs the payout core's `audit` on the stored
 //!    summary (every sum, standing, weight and the row recomputed), and rebuilds the summary from
 //!    the gathered facts and compares the bytes, so a changed ledger row inside the watermarks
 //!    shows;
-//! 4. signs `ok` or `fail` with the reason and inserts the verdict.
+//! 5. signs `ok` or `fail` with the reason and inserts the verdict.
 //!
 //! The signer sends the audited row only after an `ok` signed by the auditor's key.
 #![forbid(unsafe_code)]
@@ -18,11 +20,13 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("the dev feature (--force-fail) is refused in release and canary builds");
 
+pub mod price;
+
 use sn46_chain::ChainClient;
-use sn46_epoch::close::{EpochConfig, gather};
+use sn46_epoch::close::{Closing, EpochConfig, gather};
 use sn46_epoch::inputs::owed_mismatch;
 use sn46_epoch::store::{Store, Verdict};
-use sn46_epoch::view::{credits_at, paying_boundary};
+use sn46_epoch::view::{PoolPrice, credits_at, paying_boundary, units_per_alpha_from};
 use sn46_epoch::{EpochError, key_of};
 use sn46_hop::crypto::{SigningKey, ed25519_valid};
 use sn46_hop::signed::{open_summary, summary_hash};
@@ -63,14 +67,22 @@ pub enum AuditError {
     Epoch(#[from] EpochError),
 }
 
-/// Audits the summary of epoch `key`, signed by `signer`.
+/// Who must have signed a summary, and the auditor's own TAO/USD quote (`None`: it got none).
+#[derive(Debug, Clone, Copy)]
+pub struct Expected<'a> {
+    pub signer: &'a PublicKey,
+    pub tao_usd_cents: Option<u64>,
+}
+
+/// Audits the summary of epoch `key`.
 pub async fn audit_epoch<C: ChainClient>(
     store: &Store,
     chain: &C,
     config: &EpochConfig,
     key: i64,
-    signer: &PublicKey,
+    expected: Expected<'_>,
 ) -> Result<Outcome, AuditError> {
+    let signer = expected.signer;
     let stored = store.summary_at(key).await?.ok_or(AuditError::NoSummary(key))?;
     let Ok(signature) = <[u8; 64]>::try_from(stored.signature.as_slice()) else {
         return Ok(Outcome::fail("signature", "not a 64-byte signature"));
@@ -87,7 +99,12 @@ pub async fn audit_epoch<C: ChainClient>(
     let Some(to_seq) = store.watermark_at(key).await? else {
         return Ok(Outcome::fail("watermark", "no watermark recorded for the epoch"));
     };
-    let facts = match gather(store, chain, config, summary.claim_epoch, to_seq).await {
+    if let Some(fail) = price_mismatch(chain, config, &summary, expected.tao_usd_cents).await? {
+        return Ok(fail);
+    }
+    let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
+    let closing = Closing { claim: summary.claim_epoch, to_seq, price };
+    let facts = match gather(store, chain, config, closing).await {
         Ok(facts) => facts,
         Err(EpochError::Unsettled) => {
             return Ok(Outcome::fail("unsettled", "the previous epoch is not settled"));
@@ -125,6 +142,33 @@ pub async fn audit_epoch<C: ChainClient>(
     let lines = u32::try_from(summary.miners.len()).unwrap_or(u32::MAX);
     debug_assert!(summary.miners.len() <= sn46_types::epoch::SUMMARY_LINES_MAX);
     Ok(Outcome::Ok { lines })
+}
+
+/// A failed outcome when the summary's price is not the chain's moving alpha price at its claim
+/// end times the auditor's quote, within `price::BAND_BP`, or when the auditor has no quote.
+async fn price_mismatch<C: ChainClient>(
+    chain: &C,
+    config: &EpochConfig,
+    summary: &EpochSummary,
+    tao_usd_cents: Option<u64>,
+) -> Result<Option<Outcome>, AuditError> {
+    let Some(cents) = tao_usd_cents else {
+        return Ok(Some(Outcome::fail("price", "the auditor got no TAO/USD quote")));
+    };
+    let moving = chain
+        .moving_price_at(config.netuid, summary.claim_epoch.end())
+        .await
+        .map_err(EpochError::from)?;
+    let signed = summary.pool.units_per_alpha();
+    let own = units_per_alpha_from(moving, cents);
+    if own.is_some_and(|own| price::within_band(signed, own)) {
+        return Ok(None);
+    }
+    let detail = format!(
+        "valued at {signed} units per alpha where the moving price and a quote of {cents} cents \
+         give {own:?}"
+    );
+    Ok(Some(Outcome::fail("price", detail)))
 }
 
 /// The previous epoch's payout lines, recomputed from its summary and what the epoch that paid it
