@@ -7,7 +7,7 @@ use sn46_chain::{ChainClient, ClientError};
 use sn46_epoch::source::{Earlier, EpochSource, PayoutRow};
 use sn46_epoch::view::{credits_at, paying_boundary};
 use sn46_log::events::EpochEvent;
-use sn46_payout::summary::{SettleError, Settlement, settle_epoch};
+use sn46_payout::summary::{Settlement, settle_epoch};
 use sn46_types::epoch::{AlphaRao, Credited};
 use sn46_types::ids::{Block, EpochId, Hotkey};
 use sn46_types::units::Owed;
@@ -33,22 +33,19 @@ pub async fn credits<C: ChainClient, S>(
 }
 
 /// Settles `closed` against the credits of the epoch block `paid_at` and stores the payout
-/// lines. The idle counts of the dust rule (P2) come from `previous`, the settlement before it
-/// when this process made it, else from the payout lines stored for the summary the close
-/// followed (a restart).
+/// lines. The idle counts of the dust rule (P2) come from the payout lines stored for the summary
+/// the close started from, which also gave it its balances: never from whatever this process
+/// settled last. After a missed close the two differ (the close starts from the reference
+/// validator's newer checkpoint), and the same summary would settle one way in this process and
+/// another after a restart.
 pub async fn settle_closed<C: ChainClient, S: EpochSource>(
     signer: &Signer<C, S>,
     closed: &Closed,
     paid_at: Block,
-    previous: Option<&Settlement>,
 ) -> Result<Settlement, SignerError> {
     let per_miner = credits(signer, closed, paid_at).await?;
     let credited = Credited::new(closed.summary.pay_epoch, per_miner, AlphaRao::ZERO)?;
-    let idle = match previous.filter(|p| closed.summary.claim_epoch.follows(&p.epoch)) {
-        // A settlement this process made has one line a hotkey; one that has not is no start.
-        Some(settled) => Some(settled.idle_before().map_err(|_| SettleError::Previous)?),
-        None => closed.facts.earlier.as_ref().map(Earlier::idle_before).transpose()?,
-    };
+    let idle = closed.facts.earlier.as_ref().map(Earlier::idle_before).transpose()?;
     let settlement = settle_epoch(&closed.summary, &closed.standings, &credited, idle.as_ref())?;
     let rows: Vec<PayoutRow> = closed
         .summary
@@ -103,8 +100,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             self.log.log(now(), &EpochEvent::NotLanded { epoch, detail });
         }
-        let previous = self.previous.as_ref();
-        let settlement = settle_closed(&self.signer, &sent.closed, paid_at, previous).await?;
+        let settlement = settle_closed(&self.signer, &sent.closed, paid_at).await?;
         self.log_settlement(epoch, &settlement);
         self.previous = Some(settlement);
         self.state.settled();

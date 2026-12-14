@@ -60,7 +60,7 @@ pub struct Primary<C, S, A> {
     epoch: Option<EpochId>,
     /// The chain's last epoch block and tempo as the last tick read them.
     shape: Option<(Block, u16)>,
-    /// The settlement of the last paid epoch: the idle counts the next one starts from.
+    /// The settlement of the last paid epoch this process made.
     previous: Option<Settlement>,
     /// The metagraph read once per tick (a full read is ~30 s on the finney entrypoint).
     graph: std::sync::Mutex<Option<Metagraph>>,
