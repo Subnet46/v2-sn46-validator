@@ -3770,6 +3770,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sn46-endpoint"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sn46-epoch",
+ "sn46-hop",
+ "sn46-types",
+ "subxt-signer",
+ "thiserror 2.0.21",
+ "tokio",
+ "webpki-roots",
+]
+
+[[package]]
 name = "sn46-epoch"
 version = "0.0.0"
 source = "git+ssh://git@github.com/Subnet46/v2-sn46-epoch.git?rev=b28a6f18c1829bf0f6b60e4e827da8a48b4e9750#b28a6f18c1829bf0f6b60e4e827da8a48b4e9750"
