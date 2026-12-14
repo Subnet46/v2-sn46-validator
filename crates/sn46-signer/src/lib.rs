@@ -20,6 +20,11 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in release builds");
 
+/// The generation of the ledger data this release writes and reads (`--formats`): 2 is the
+/// summary carrying its work-set hash, kept per validator behind control's endpoint. A release
+/// that prints a lower number cannot read what this one wrote; the updater never rolls back to it.
+pub const FORMATS: u32 = 2;
+
 pub mod burn;
 pub mod cycle;
 pub mod gate;

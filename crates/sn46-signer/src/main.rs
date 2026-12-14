@@ -1,7 +1,8 @@
 //! `sn46-signer <deployment file> --role primary [--force-fail] [--corrupt-readback]`
 //! `sn46-signer <deployment file> --role watchdog`
 //! `sn46-signer --new-key <file> | --public-key <file>`
-//! `sn46-signer --help | --version`
+//! `sn46-signer <deployment file> --role primary|watchdog --check`
+//! `sn46-signer --formats | --help | --version`
 //!
 //! Exit codes: 0 for `--help` and `--version`, 2 for bad arguments, 78 (`EX_CONFIG`) for what the
 //! operator must fix (the deployment file, a key file, a hotkey the subnet does not know as a
@@ -48,9 +49,9 @@ use sn46_types::ids::{Hotkey, UnixMillis};
 use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
 
-const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog
+const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog [--check]
        sn46-signer --new-key <file> | --public-key <file>
-       sn46-signer --help | --version
+       sn46-signer --formats | --help | --version
   primary   closes, audits, submits and settles every epoch (/etc/sn46/signer.toml)
   watchdog  on a second machine, writes the burn row when the primary is silent
             (/etc/sn46/watchdog.toml)
@@ -58,6 +59,8 @@ const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdo
                 for key_file and prints its public key
   --public-key  prints the public key of the seed in <file> (signer_public_key,
                 auditor_public_key)
+  --check       reads the deployment file and the role's keys, no network: exit 0 or 78
+  --formats     prints the generation of the ledger data this release writes
   The deployment file's fields are in signer.example.toml; docs/OPERATOR.md has the rest.
   dev builds only: --force-fail, --corrupt-readback";
 /// The release tag this binary was built for (`SN46_VERSION` at build time), else `dev`.
@@ -238,6 +241,10 @@ async fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "sn46-signer {VERSION}");
         return ExitCode::SUCCESS;
     }
+    if args.iter().any(|a| a == "--formats") {
+        let _ = writeln!(std::io::stdout(), "{}", sn46_signer::FORMATS);
+        return ExitCode::SUCCESS;
+    }
     if let Some(done) = key_command(&args) {
         return done;
     }
@@ -246,6 +253,15 @@ async fn main() -> ExitCode {
         complain(USAGE);
         return ExitCode::from(2);
     };
+    if args.iter().any(|a| a == "--check") {
+        return check(file, role, &args).map_or_else(
+            |e| {
+                complain(&e.text);
+                ExitCode::from(e.status)
+            },
+            |()| ExitCode::SUCCESS,
+        );
+    }
     let Ok((log, writer)) = Logger::start(std::io::stdout(), Level::Info, 10_000) else {
         return ExitCode::FAILURE;
     };
@@ -265,7 +281,21 @@ async fn main() -> ExitCode {
     )
 }
 
-async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -> Result<(), Stop> {
+/// Everything the primary reads before it goes on the network, checked against each other.
+struct PrimaryInputs {
+    deploy: Deployment,
+    faults: Faults,
+    config: sn46_epoch::close::EpochConfig,
+    /// Signs summaries.
+    key: SigningKey,
+    auditor_key: [u8; 32],
+    auditor: ProcessAuditor,
+    pair: Keypair,
+    source: HttpSource,
+    quotes: TaoQuotes,
+}
+
+fn primary_inputs(file: &str, args: &[String]) -> Result<PrimaryInputs, Stop> {
     let deploy = deployment(file)?;
     let faults = faults(args)?;
     let config = deploy.epoch_config().map_err(|e| Stop::config(format!("{file}: {e}")))?;
@@ -275,11 +305,64 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
         config: PathBuf::from(set(deploy.audit_config.as_deref(), "audit_config")?),
     };
     let pair = hotkey_pair(&deploy)?;
-    let hotkey = Hotkey::from_public_key(pair.public_key().0);
-    let binder = hotkey_pair(&deploy)?;
     let source =
         HttpSource::new(&deploy.ledger_url, config.validator, KeyRole::Signer, request_key)
             .map_err(|e| Stop::config(format!("ledger_url: {e}")))?;
+    chain_checks(&deploy)?;
+    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
+    let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
+    Ok(PrimaryInputs { deploy, faults, config, key, auditor_key, auditor, pair, source, quotes })
+}
+
+/// `--check`: the deployment file and the keys the role needs, read without any network, as the
+/// start reads them. The updater runs it on a release before switching to it.
+fn check(file: &str, role: &str, args: &[String]) -> Result<(), Stop> {
+    let (pair, validator) = match role {
+        "primary" => {
+            let p = primary_inputs(file, args)?;
+            same_identity(file, &p.deploy, &p.auditor.config.display().to_string())?;
+            (p.pair, p.config.validator)
+        }
+        "watchdog" => {
+            let deploy = deployment(file)?;
+            let config = deploy.epoch_config().map_err(|e| Stop::config(format!("{file}: {e}")))?;
+            chain_checks(&deploy)?;
+            (hotkey_pair(&deploy)?, config.validator)
+        }
+        _ => return Err(Stop { status: 2, text: USAGE.to_owned() }),
+    };
+    // The start refuses this too, only later, after the chain answers.
+    let held = Hotkey::from_public_key(pair.public_key().0);
+    if held != validator {
+        let why =
+            format!("hotkey_uri_file holds the hotkey {held}, but validator_hotkey is {validator}");
+        return Err(Stop::config(why));
+    }
+    Ok(())
+}
+
+/// The auditor's deployment file names the validator and the two keys this one names: a key
+/// rotated in one file only passes both files' own checks, and every audit fails after the start.
+fn same_identity(file: &str, deploy: &Deployment, audit_file: &str) -> Result<(), Stop> {
+    let audit = deployment(audit_file)?;
+    let named = |d: &Deployment| {
+        let keys = (hex32(&d.signer_public_key).ok(), hex32(&d.auditor_public_key).ok());
+        (d.validator_hotkey.clone(), keys)
+    };
+    if named(deploy) != named(&audit) {
+        return Err(Stop::config(format!(
+            "{file} and {audit_file} name another validator_hotkey, signer_public_key or \
+             auditor_public_key"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -> Result<(), Stop> {
+    let PrimaryInputs { deploy, faults, config, key, auditor_key, auditor, pair, source, quotes } =
+        primary_inputs(file, args)?;
+    let hotkey = Hotkey::from_public_key(pair.public_key().0);
+    let binder = hotkey_pair(&deploy)?;
     let mut said = None;
     let mut bound = bind_keys(&source, auditor_key, &binder, &mut said).await;
     if bound {
@@ -289,8 +372,6 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
     let signer = Signer { source, chain, config, key, auditor: auditor_key, hotkey };
-    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
-    let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
     let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
     let mut primary = Primary::new(signer, auditor, faults, price, log.clone());
     let mut outages = Outages::new(RECONNECT_AFTER);
@@ -446,6 +527,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     }
 }
 
+/// The deployment's `chain_checks` mode, when this build may use it: `--check` refuses offline
+/// what the start would refuse once it connects.
+fn chain_checks(deploy: &Deployment) -> Result<sn46_chain::ChainChecks, Stop> {
+    sn46_audit::chain_checks(deploy, sn46_chain::ChainChecks::allowed)
+        .map_err(|e| Stop::config(e.to_string()))
+}
+
 /// A field the primary needs that the watchdog's copy of the file may leave out.
 fn set<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, Stop> {
     value.ok_or_else(|| Stop::config(format!("{name} is not set")))
@@ -458,7 +546,7 @@ async fn connect_chain(
     pair: Keypair,
     log: &Logger,
 ) -> Result<LiveChain, Stop> {
-    let checks = deploy.chain_checks().map_err(|e| Stop::config(e.to_string()))?;
+    let checks = chain_checks(deploy)?;
     log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
     let stop = |url: &str, e: sn46_chain::ClientError| match e {
         sn46_chain::ClientError::Unavailable => Stop::later(format!("chain: no answer from {url}")),

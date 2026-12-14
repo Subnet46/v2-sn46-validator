@@ -1,9 +1,11 @@
 //! `sn46-audit <deployment file> <epoch key> [--force-fail]`: audits one epoch's summary and
 //! writes the signed verdict. Exit 0 when a verdict was written (ok or fail), 1 when none could
-//! be, 2 on bad arguments. The signer runs it after storing a summary; an operator runs it only
-//! for `--help` and `--version`. It reads the ledger and writes its verdict through control's
-//! endpoint (ADR 0026), its requests signed with its own key, which the signer bound to the
-//! hotkey beside its own: it may write verdicts and nothing else.
+//! be, 2 on bad arguments. `sn46-audit <deployment file> --check` reads the file and the
+//! auditor's key without any network: 0 when usable, 78 (`EX_CONFIG`) when not; the updater runs
+//! it before switching to a release. The signer runs it after storing a summary; an operator runs
+//! it only for `--help` and `--version`. It reads the ledger and writes its verdict through
+//! control's endpoint (ADR 0026), its requests signed with its own key, which the signer bound to
+//! the hotkey beside its own: it may write verdicts and nothing else.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -13,14 +15,20 @@ use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict, standi
 use sn46_chain::live::LiveChain;
 use sn46_endpoint::keys::load_key;
 use sn46_endpoint::{HttpSource, KeyRole};
+use sn46_epoch::close::EpochConfig;
 use sn46_epoch::deploy::{Deployment, hex32};
 use sn46_epoch::source::EpochSource as _;
+use sn46_hop::crypto::SigningKey;
 use sn46_log::Level;
 use sn46_log::events::AuditEvent;
 use sn46_log::sink::Logger;
 use sn46_types::ids::{Block, EpochId, UnixMillis};
 
+/// Exit status for a deployment file or key that cannot be used (sysexits.h `EX_CONFIG`).
+const EXIT_CONFIG: u8 = 78;
+
 const USAGE: &str = "usage: sn46-audit <deployment file> <epoch key>
+       sn46-audit <deployment file> --check
        sn46-audit --help | --version
   Audits one epoch's summary and writes the signed verdict. sn46-signer runs it once per epoch
   with its audit_config (/etc/sn46/audit.toml); there is no need to run it by hand.
@@ -57,6 +65,17 @@ async fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "sn46-audit {VERSION}");
         return ExitCode::SUCCESS;
     }
+    if let [file, flag] = args.as_slice()
+        && flag == "--check"
+    {
+        return match prepare(file) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                complain(&e);
+                ExitCode::from(EXIT_CONFIG)
+            }
+        };
+    }
     let (Some(file), Some(key)) = (args.first(), args.get(1).and_then(|k| k.parse::<i64>().ok()))
     else {
         complain(USAGE);
@@ -83,14 +102,25 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(), String> {
+/// What one audit needs, read and checked against each other without any network.
+struct Prepared {
+    deploy: Deployment,
+    config: EpochConfig,
+    /// The signer's public key.
+    signer: [u8; 32],
+    auditor: SigningKey,
+    store: HttpSource,
+    quotes: TaoQuotes,
+}
+
+fn prepare(file: &str) -> Result<Prepared, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    let deploy = Deployment::parse(&text).map_err(|e| e.to_string())?;
-    let config = deploy.epoch_config().map_err(|e| e.to_string())?;
-    let signer = hex32(&deploy.signer_public_key).map_err(|e| e.to_string())?;
+    let deploy = Deployment::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+    let config = deploy.epoch_config().map_err(|e| format!("{file}: {e}"))?;
+    let signer = hex32(&deploy.signer_public_key).map_err(|e| format!("{file}: {e}"))?;
     // The seed twice: it signs the verdict, and the requests to the ledger endpoint.
     let auditor = load_key(&deploy.key_file).map_err(|e| e.to_string())?;
-    let named = hex32(&deploy.auditor_public_key).map_err(|e| e.to_string())?;
+    let named = hex32(&deploy.auditor_public_key).map_err(|e| format!("{file}: {e}"))?;
     if auditor.public_key() != named || named == signer {
         return Err(format!(
             "key_file {} is not the auditor's key (auditor_public_key), or is the signer's",
@@ -101,12 +131,19 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
     let store =
         HttpSource::new(&deploy.ledger_url, config.validator, KeyRole::Auditor, request_key)
             .map_err(|e| format!("ledger_url: {e}"))?;
+    sn46_audit::chain_checks(&deploy, sn46_chain::ChainChecks::allowed)
+        .map_err(|e| e.to_string())?;
+    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
+    let quotes = TaoQuotes::new(url).map_err(|e| format!("tao_price_url: {e}"))?;
+    Ok(Prepared { deploy, config, signer, auditor, store, quotes })
+}
+
+async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(), String> {
+    let Prepared { deploy, config, signer, auditor, store, quotes } = prepare(file)?;
     let pair = read_only_keypair().ok_or("keypair")?;
     let chain = connect_chain(&deploy, pair, log).await?;
     let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;
     let hash = stored.as_ref().map_or([0; 32], |s| s.hash);
-    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
-    let quotes = TaoQuotes::new(url).map_err(|e| e.to_string())?;
     let expected = Expected { signer: &signer, tao_usd_cents: quotes.audit_cents().await };
     let mut outcome =
         audit_epoch(&store, &chain, &config, key, expected).await.map_err(|e| e.to_string())?;
@@ -135,7 +172,8 @@ async fn connect_chain(
     pair: subxt_signer::sr25519::Keypair,
     log: &Logger,
 ) -> Result<LiveChain, String> {
-    let checks = deploy.chain_checks().map_err(|e| e.to_string())?;
+    let checks = sn46_audit::chain_checks(deploy, sn46_chain::ChainChecks::allowed)
+        .map_err(|e| e.to_string())?;
     log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
     let chain = LiveChain::connect_with(&deploy.chain_url, pair.clone(), checks)
         .await

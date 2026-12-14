@@ -243,6 +243,24 @@ pub async fn record_verdict<S: EpochSource>(
     Ok(store.insert_verdict(&verdict, now_ms).await?)
 }
 
+/// The chain-check mode `deploy` names, when `allowed` (the build's own rule,
+/// `ChainChecks::allowed`: a release build takes only `strict`). The start refuses a mode the
+/// build may not use only once it connects; `--check` reads this, so the updater marks such a
+/// configuration blocked instead of restarting into a start that is known to fail.
+pub fn chain_checks(
+    deploy: &sn46_epoch::deploy::Deployment,
+    allowed: impl FnOnce(sn46_chain::ChainChecks) -> bool,
+) -> Result<sn46_chain::ChainChecks, EpochError> {
+    let checks = deploy.chain_checks()?;
+    if allowed(checks) {
+        Ok(checks)
+    } else {
+        Err(EpochError::Range(
+            "chain_checks: this build takes only strict (localnet is for dev builds)",
+        ))
+    }
+}
+
 /// `outcome`, when `stands` (the ledger's answer to its verdict's write) says the same of the
 /// summary. The ledger keeps a verdict only when it was signed after the latest it holds, so the
 /// answer may be a later audit's: then this audit decided nothing, and says so instead of ok.
