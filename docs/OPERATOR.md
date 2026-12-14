@@ -12,23 +12,23 @@ row; when anything is in doubt it submits the burn row.
   this when it starts and refuses to run otherwise, before it writes anything to the chain.
 - **A host.** Linux on x86_64 or aarch64 with systemd, glibc 2.35 or newer (Ubuntu 22.04 and 24.04
   are tested), and outbound access to a subtensor node (`wss://entrypoint-finney.opentensor.ai:443`
-  by default) and to the ledger. It serves nothing: no port needs to be open. A second host for
+  by default) and to the ledger endpoint (HTTPS). It serves nothing: no port needs to be open. A second host for
   the watchdog is recommended (section 7).
-- **Access to the ledger, from us.** The settlements the validator pays for live in the SN46 ledger,
-  a Postgres database we run. You get two connection URLs from us, one per process, each with its
-  own Postgres role:
+- **Nothing from us.** The settlements the validator pays for live in the SN46 ledger, which the
+  validator reads and writes through our ledger endpoint, `https://control.instantnetwork.ai`, over
+  HTTPS. There is no database login, password or private link to ask for: the endpoint serves a
+  hotkey that holds a validator permit on netuid 46, and each validator sees its own summaries,
+  verdicts and payouts. At every start the signer tells the endpoint, in a message your hotkey
+  signs, which two keys speak for it (section 3):
 
-  | process | role | what the role may do |
+  | process | key | what the endpoint takes from it |
   |---|---|---|
-  | `sn46-signer` | `sn46_validator` | read the settlements; write epoch watermarks, summaries and payouts |
-  | `sn46-audit` | `sn46_audit` | read everything; write audit verdicts only |
+  | `sn46-signer` | `signer.key` | reads; its epoch summaries, payout lines and commit journal |
+  | `sn46-audit` | `auditor.key` | reads; its audit verdicts only |
 
-  Both URLs have the form `postgres://<role>:<password>@<host>:<port>/sn46`; the host, port and
-  passwords are the ones we send you. Two cautions:
-  - this release connects to Postgres **without TLS**: use the ledger address only over the private
-    link we set up with you, never across the open internet;
-  - the ledger holds one validator's summaries per epoch, so ask us before pointing a second
-    signer at the same ledger.
+  Requests are signed with those keys and carry the time: keep the host's clock within a minute
+  of real time (NTP). The endpoint answers up to 600 requests a minute per hotkey; an epoch takes
+  a few dozen.
 
 ## 2. Install
 
@@ -61,8 +61,10 @@ sudoedit /etc/sn46/hotkey.uri                      # the validator hotkey's secr
 sudo chown sn46:sn46 /etc/sn46/signer.key /etc/sn46/auditor.key
 ```
 
-- `signer.key` signs the epoch summaries; `auditor.key` signs the audit verdicts. Each is a fresh
-  ed25519 seed (64 hex). `sn46-signer --public-key <file>` prints a seed's public key again.
+- `signer.key` signs the epoch summaries; `auditor.key` signs the audit verdicts; each also signs
+  its process's requests to the ledger endpoint. Each is a fresh ed25519 seed (64 hex), and the
+  two must differ. `sn46-signer --public-key <file>` prints a seed's public key again. New keys
+  take effect at the signer's next start, when it binds them to your hotkey.
 - `hotkey.uri` is your validator hotkey as a secret URI, on one line: either its mnemonic phrase
   or its seed as `0x` followed by 64 hex. In a btcli wallet these are the `secretPhrase` and
   `secretSeed` fields of `~/.bittensor/wallets/<wallet>/hotkeys/<hotkey>`. The coldkey is never
@@ -86,7 +88,7 @@ start, so delete that line when you upgrade.
 
 | field | value |
 |---|---|
-| `ledger_url` | the ledger URL we gave you: the `sn46_validator` one in `signer.toml`, the `sn46_audit` one in `audit.toml` |
+| `ledger_url` | `https://control.instantnetwork.ai`: our ledger endpoint, the same in both files. It is an `https://` address, not a database: a `postgres://` URL from an older release is refused at start, and so is plain `http://` to any host but this one |
 | `chain_url` | a subtensor node: `wss://entrypoint-finney.opentensor.ai:443`, or your own finney node |
 | `network` | `finney` (mainnet); `test` and `local` exist for our test chains |
 | `netuid` | `46` |
@@ -96,7 +98,7 @@ start, so delete that line when you upgrade.
 | `validator_hotkey` | your validator hotkey's ss58 address; it must be the hotkey in `hotkey.uri` |
 | `signer_public_key` | what `--new-key signer.key` printed |
 | `auditor_public_key` | what `--new-key auditor.key` printed |
-| `key_file` | `/etc/sn46/signer.key` in `signer.toml`, `/etc/sn46/auditor.key` in `audit.toml` |
+| `key_file` | `/etc/sn46/signer.key` in `signer.toml`, `/etc/sn46/auditor.key` in `audit.toml`; each must be the seed of the public key the file names for it |
 | `hotkey_uri_file` | `/etc/sn46/hotkey.uri` (signer and watchdog) |
 | `audit_bin` | `/usr/local/bin/sn46-audit`: the auditor the signer runs once per epoch |
 | `audit_config` | `/etc/sn46/audit.toml` |
@@ -110,8 +112,8 @@ journalctl -u sn46-signer -f
 systemctl status sn46-signer
 ```
 
-At start the signer reads its files, logs whether it reaches the ledger, connects to the node and
-checks your hotkey on netuid 46. Then it ticks every two seconds: at each epoch boundary it closes
+At start the signer reads its files, binds its two keys to your hotkey at the ledger endpoint,
+connects to the node and checks your hotkey on netuid 46. Then it ticks every two seconds: at each epoch boundary it closes
 the epoch, runs the auditor and submits the row. Lines to expect:
 
 | line | meaning |
@@ -120,14 +122,21 @@ the epoch, runs the auditor and submits the row. Lines to expect:
 | `epoch closed`, `weights set` | the normal epoch |
 | `burn row restored`, `dead man row` | the burn row went out (a failure, or the watchdog) |
 | `chain unavailable detail=...` | a tick failed; the detail names what failed (the node, the ledger, the auditor). It retries by itself |
-| `sn46-signer: ledger_url: ...` | the ledger cannot be reached at start; the signer keeps running and retries |
+| `epoch close waiting ... why=ledger_endpoint` | the ledger endpoint is out of reach; the burn row stays and the close is made when it answers, over everything settled meanwhile |
+| `epoch close waiting ... why=watermark` | the endpoint has not recorded the epoch's end yet; the close follows within seconds |
+| `sn46-signer: binding the keys at the ledger endpoint: ...` | the endpoint did not take the keys at start; the signer keeps running with the burn row and tries again every tick. Status 401: the host's clock is off; 403: the hotkey holds no validator permit; 409: another signer runs with this hotkey |
+| `sn46-signer: ledger_url: ...` | the first read through the endpoint failed; the signer keeps running and retries |
 
 The unit restarts the signer after a crash or an unreachable node. It does **not** restart it when
 the exit status is `78`: that means something only you can fix, and the last journal line says
 what. Fix it, then `sudo systemctl restart sn46-signer`. The usual ones:
 
-- `cannot read the deployment file`, `key_file ...`, `hotkey_uri_file ...`: a missing file or wrong
+- `cannot read the deployment file`, `key file ...`, `hotkey_uri_file ...`: a missing file or wrong
   permissions (the files must be readable by `sn46`);
+- `ledger_url: not the URL of a ledger endpoint`: the field still holds a database URL, or one
+  that is not `https://host` (the message says which; it never repeats the URL);
+- `key_file ... is not the key signer_public_key names`: the seed and the public key in the file
+  do not belong together;
 - `hotkey_uri_file holds the hotkey X, but validator_hotkey is Y`: the two do not match;
 - `is not registered on netuid 46`, `has no validator permit`: register or stake, then restart;
 - `runtime spec N changed <item> ...`: a chain upgrade changed something the validator uses; update the validator (section 6) once a release for that runtime is out.
@@ -153,8 +162,8 @@ with an older version rolls back.
 The chain keeps paying the last row a validator set until a new one replaces it, so a dead signer
 would leave its last real row paying. The watchdog guards against that: on a **second machine** it
 watches the chain, and when the primary has written nothing by near the end of an epoch it writes
-the burn row with your hotkey. It can only ever write the burn row, reads no ledger and needs no
-ledger access.
+the burn row with your hotkey. It can only ever write the burn row, reads no ledger and binds no
+key.
 
 On the second machine:
 
@@ -166,3 +175,4 @@ On the second machine:
    line every few seconds says how many blocks ago it last saw the primary write.
 
 Never run a second primary signer with the same hotkey: one signer per hotkey, plus its watchdog.
+The ledger endpoint follows the keys of the signer that started last.

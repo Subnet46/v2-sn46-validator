@@ -9,6 +9,10 @@ the row is the burn row.
   near the end of an epoch.
 - `sn46-audit`: the independent auditor; the signer runs it once per epoch.
 
+Both read and write the SN46 ledger through control's ledger endpoint over HTTPS
+(`crates/sn46-endpoint`), each with its own key bound to the validator hotkey; a validator holds
+no database login.
+
 ## Install and run
 
 ```sh
@@ -20,7 +24,7 @@ the `sn46` user, `/etc/sn46` with example configs, and the `sn46-signer` and `sn
 it enables nothing. Without `--system` it installs into `~/.local/bin` and `~/.local/share/sn46`.
 
 **[docs/OPERATOR.md](docs/OPERATOR.md)** has the rest: what you need (a hotkey with a validator
-permit on SN46, a host, ledger access from us), keys, every config field, starting, logs and health,
+permit on SN46 and a host; nothing from us), keys, every config field, starting, logs and health,
 updating (re-run the installer with `SN46_VERSION`), and the watchdog.
 
 ## Build from source

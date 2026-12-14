@@ -266,3 +266,18 @@ async fn the_auditor_goes_by_the_verdict_control_answers_with() {
     let answer = record_verdict(&source, &auditor, subject(), &fail, at + 30).await.unwrap();
     assert_eq!(standing(fail, &answer), Err(AuditError::Superseded { ok: true }));
 }
+
+#[test]
+fn the_example_files_name_the_ledger_endpoint_and_no_database() {
+    use sn46_endpoint::{HttpSource, KeyRole};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+    for (name, role) in [("signer", KeyRole::Signer), ("audit", KeyRole::Auditor)] {
+        let text = std::fs::read_to_string(format!("{dir}/{name}.example.toml")).unwrap();
+        let deploy = sn46_epoch::deploy::Deployment::parse(&text).unwrap();
+        let key = world::common::signer_key();
+        let validator = sn46_types::ids::Hotkey::from_public_key(world::common::VALIDATOR);
+        assert_eq!(deploy.ledger_url, "https://control.instantnetwork.ai");
+        HttpSource::new(&deploy.ledger_url, validator, role, key).unwrap();
+        assert!(!text.contains("postgres") && !text.contains("password"), "{name}");
+    }
+}
