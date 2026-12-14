@@ -3,7 +3,7 @@
 # (`--control`, `--root` override them; a release build takes only an https control URL).
 
 # Version directories (<install_dir>/<version>/), the `current` link the signer units run
-# (ExecStart=<install_dir>/current/sn46-signer ...), and updater/{current,previous}.
+# through (/usr/local/bin/sn46-signer points into it), and updater/{current,previous}.
 # install_dir = "/opt/sn46/validator"
 
 # Which units the updater restarts, signer first. Default: those of sn46-signer and

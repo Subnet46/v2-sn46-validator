@@ -16,16 +16,20 @@ no database login.
 ## Install and run
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | sh -s -- --system
+curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh |
+  SN46_HOTKEY=<the validator hotkey's ss58> sh -s -- --system
 ```
 
-Linux, x86_64 or aarch64, with systemd. `--system` installs the binaries in `/usr/local/bin`, creates
-the `sn46` user, `/etc/sn46` with example configs, and the `sn46-signer` and `sn46-watchdog` units;
-it enables nothing. Without `--system` it installs into `~/.local/bin` and `~/.local/share/sn46`.
+Linux, x86_64 or aarch64, with systemd. The installer takes only a release whose record the fleet
+root signed. `--system` unpacks it under `/opt/sn46/validator` with links in `/usr/local/bin`,
+creates the `sn46` user, the two keys and `/etc/sn46/signer.toml` and `audit.toml` (when missing),
+and installs the `sn46-signer`, `sn46-watchdog` and `sn46-updater` units; it enables nothing.
+Without `--system` it installs into `~/.local/bin` and `~/.local/share/sn46`, with no updater.
 
 **[docs/OPERATOR.md](docs/OPERATOR.md)** has the rest: what you need (a hotkey with a validator
 permit on SN46 and a host; nothing from us), keys, every config field, starting, logs and health,
-updating (re-run the installer with `SN46_VERSION`), and the watchdog.
+updating (`sn46-updater.timer` keeps the host on the newest signed release and rolls a failing
+one back), and the watchdog.
 
 ## Build from source
 

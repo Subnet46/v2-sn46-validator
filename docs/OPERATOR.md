@@ -33,31 +33,48 @@ row; when anything is in doubt it submits the burn row.
 ## 2. Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | sh -s -- --system
+curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh |
+  SN46_HOTKEY=<the validator hotkey's ss58> sh -s -- --system
 ```
 
-The installer downloads the latest release, checks it against the release's `SHA256SUMS`, and,
-with `--system` (using sudo):
+The installer downloads the latest release and checks it before anything from it runs: the
+release's `RELEASE` record must carry the fleet root's signature (the key is in the script and in
+the updater), the record names the sha256 of `SHA256SUMS`, and `SHA256SUMS` names the tarball's.
+Then, with `--system` (using sudo), it:
 
-- installs `sn46-signer` and `sn46-audit` in `/usr/local/bin`;
+- unpacks the release into `/opt/sn46/validator/<release number>/`, points the `current` link at
+  it and `/usr/local/bin/sn46-signer`, `sn46-audit` and `sn46-updater` into it;
 - creates the `sn46` system user the services run as (no login, no home);
-- creates `/etc/sn46` as `root:sn46`, mode `0750`, with `signer.example.toml` and
-  `audit.example.toml` in it;
-- installs the units `sn46-signer.service` and `sn46-watchdog.service` in `/etc/systemd/system`.
+- creates `/etc/sn46` as `root:sn46`, mode `0750`, with the example configs in it;
+- installs the units `sn46-signer.service`, `sn46-watchdog.service`, `sn46-updater.service`,
+  `sn46-updater-fallback.service` and `sn46-updater.timer` in `/etc/systemd/system`;
+- with `SN46_HOTKEY`, each only when missing: makes `signer.key` and `auditor.key` (section 3) and
+  writes `signer.toml` and `audit.toml` from the examples with the hotkey and the two public keys
+  filled in (section 4). Without `SN46_HOTKEY` it writes no key and no config.
 
-It never enables or starts a unit and never writes a real config or key. Running it again is safe:
-it changes only what differs and says so. `sn46-signer --version` names the installed release.
+It never enables or starts a unit and never touches a config or key that exists. Running it again
+is safe: it changes only what differs and says so. `sn46-signer --version` names the installed
+release. A host installed before the updater existed is moved to this layout by the same command
+(its binaries in `/usr/local/bin` become links); restart the units afterwards, as it says.
 
 ## 3. Keys
 
 Each key lives in its own file in `/etc/sn46`, owned by `sn46`, mode `0600`. No key is ever read
 from a config file or printed.
 
+The installer made `signer.key` and `auditor.key` when it was given `SN46_HOTKEY`. The hotkey's
+secret is the one file to write by hand:
+
+```sh
+sudo install -o sn46 -g sn46 -m 600 /dev/null /etc/sn46/hotkey.uri
+sudoedit /etc/sn46/hotkey.uri                      # the validator hotkey's secret, see below
+```
+
+Without `SN46_HOTKEY`, make the two keys yourself and put their public keys in both configs:
+
 ```sh
 sudo sn46-signer --new-key /etc/sn46/signer.key    # prints the public key: signer_public_key
 sudo sn46-signer --new-key /etc/sn46/auditor.key   # prints the public key: auditor_public_key
-sudo install -o sn46 -g sn46 -m 600 /dev/null /etc/sn46/hotkey.uri
-sudoedit /etc/sn46/hotkey.uri                      # the validator hotkey's secret, see below
 sudo chown sn46:sn46 /etc/sn46/signer.key /etc/sn46/auditor.key
 ```
 
@@ -146,16 +163,66 @@ set` once per epoch (360 blocks, about 72 minutes, on mainnet).
 
 ## 6. Updating
 
-There is no automatic update yet. To update, run the installer again, with `SN46_VERSION` naming a
-release from <https://github.com/Subnet46/v2-sn46-validator/releases> (or nothing for the latest):
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Subnet46/v2-sn46-validator/dev/install.sh | SN46_VERSION=v0.1.4 sh -s -- --system
-sudo systemctl restart sn46-signer      # the installer names each running unit to restart
+sudo systemctl enable --now sn46-updater.timer
+journalctl -u sn46-updater -f
 ```
 
-Your configs and keys are never touched; new example files show any new field. The same command
-with an older version rolls back.
+With the timer on, `sn46-updater` runs once a minute as root and keeps the host on the newest
+release the fleet root signed:
+
+- it reads the release records from control and takes only those the root signed; a record's
+  release is downloaded, checked against the record (`SHA256SUMS`, then every binary) and unpacked
+  beside the running one. Hosts take a release at their own offset within two hours of its
+  `not_before` (`spread_secs`);
+- before a switch, and again before every restart a later round makes for it, the new release's
+  own `--check` reads this host's configs and keys. If it refuses them, nothing is restarted: the
+  journal says so every round until the config changes. `signer.toml` must name the auditor's
+  file (`audit_config`): without it no auditor can be checked and no release is taken. The
+  two files must name the same `validator_hotkey`, `signer_public_key` and
+  `auditor_public_key`: a key rotated in one file only is refused the same way
+  (`blocked-config`), so rotate a key in both files at once;
+- the signer is restarted only between ticks, under its round lock, never while a close is pending
+  or a row waits to be sent; the watchdog follows once the signer has passed, under the same
+  rules. A unit systemd holds as `failed` (a release that could not start, say after a runtime
+  upgrade it was not made for) is restarted onto a newer release without waiting for a report,
+  and so is a signer that runs but says the chain's runtime left its release behind
+  (`runtime spec N changed ...` in its journal): it cannot close anything, so there is nothing
+  to interrupt. A unit disabled while a switch waits for it, or while it is judged, is left
+  alone;
+- a restart that is followed by no report at all (the new release hangs in its start) is given
+  22 minutes, then the release is left like any that fails; so is a start the updater did not
+  ask for (a reboot just after the switch, or the unit restarting on its own);
+- a release that writes a newer data format is never left for one that cannot read it, from
+  the moment `current` names it: if it then fails, the updater stops and says `stuck` until a
+  release that reads the format is published;
+- the new release is then judged on the report it writes in `/run/sn46-signer/report`: an `ok` tick
+  within 22 minutes of the restart, then one epoch boundary it decides itself, with the close, the
+  audit and the send all `ok` (a row that reads back from the chain as another one is a failed
+  send). A tick that only waits passes nothing, nor does a boundary whose send reads `unsent`
+  (its row closed after its send window, or was not planned again at a start in mode A; the
+  signer logs `SendFailed` for it): the next boundary decides. Ticks that fail without a break for over two
+  minutes (a node blip or a reconnect does not; a node that stays away that long while a release
+  is judged sends it back), a tick past 20 minutes twice,
+  silence, a failed close, audit or send, or no boundary decided within one
+  epoch and 42 minutes of the restart: the release is left for the one before and never taken
+  again on this host;
+- a release the root revoked is left at once, for the newest one not revoked;
+- the updater updates itself last, after the new one passed its self-test; if it then fails,
+  `sn46-updater-fallback` puts the previous updater back. A revoked updater is never kept as
+  that previous one, and the updater is not replaced while the one it runs cannot be kept.
+
+`/etc/sn46/updater.example.toml` lists its settings; none is needed. `sudo sn46-updater --now`
+runs a round by hand and skips the spread. Its state is `/var/lib/sn46-updater/state` (root only,
+not a setting: the installer reads it there to know the updater owns the install): the phase, and
+the versions that failed here or were revoked. It never reads a key: the unit hides the key files
+from it.
+
+Without the timer nothing updates by itself: run the installer again, with `SN46_VERSION` naming a
+release from <https://github.com/Subnet46/v2-sn46-validator/releases> (or nothing for the latest),
+then `sudo systemctl restart sn46-signer`. Do not mix the two: once the updater has a state it owns
+the install, and the installer then only adds the release's directory: no link, unit, example,
+key or config is touched and systemd is not reloaded.
 
 ## 7. The watchdog
 
