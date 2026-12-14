@@ -25,7 +25,7 @@ pub mod price;
 use sn46_chain::ChainClient;
 use sn46_epoch::close::{Closing, EpochConfig, gather};
 use sn46_epoch::inputs::owed_mismatch;
-use sn46_epoch::store::{Store, Verdict};
+use sn46_epoch::source::{Earlier, EpochSource, Verdict};
 use sn46_epoch::view::{PoolPrice, credits_at, paying_boundary, units_per_alpha_from};
 use sn46_epoch::{EpochError, key_of};
 use sn46_hop::crypto::{SigningKey, ed25519_valid};
@@ -65,6 +65,8 @@ pub enum AuditError {
     NoSummary(i64),
     #[error(transparent)]
     Epoch(#[from] EpochError),
+    #[error("a later audit's verdict stands on the summary (ok: {ok}), not this one's")]
+    Superseded { ok: bool },
 }
 
 /// Who must have signed a summary, and the auditor's own TAO/USD quote (`None`: it got none).
@@ -75,8 +77,8 @@ pub struct Expected<'a> {
 }
 
 /// Audits the summary of epoch `key`.
-pub async fn audit_epoch<C: ChainClient>(
-    store: &Store,
+pub async fn audit_epoch<S: EpochSource, C: ChainClient>(
+    store: &S,
     chain: &C,
     config: &EpochConfig,
     key: i64,
@@ -96,14 +98,14 @@ pub async fn audit_epoch<C: ChainClient>(
     if key_of(&summary.claim_epoch)? != key {
         return Ok(Outcome::fail("epoch", "the summary is for another epoch"));
     }
-    let Some(to_seq) = store.watermark_at(key).await? else {
+    let Some(watermark) = store.watermark_at(key).await? else {
         return Ok(Outcome::fail("watermark", "no watermark recorded for the epoch"));
     };
     if let Some(fail) = price_mismatch(chain, config, &summary, expected.tao_usd_cents).await? {
         return Ok(fail);
     }
     let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
-    let closing = Closing { claim: summary.claim_epoch, to_seq, price };
+    let closing = Closing { claim: summary.claim_epoch, watermark, price };
     let facts = match gather(store, chain, config, closing).await {
         Ok(facts) => facts,
         Err(EpochError::Unsettled) => {
@@ -111,8 +113,8 @@ pub async fn audit_epoch<C: ChainClient>(
         }
         Err(e) => return Err(e.into()),
     };
-    if let Some(previous) = facts.previous_key
-        && let Err(why) = verify_previous(store, chain, config, previous).await?
+    if let Some(earlier) = &facts.earlier
+        && let Err(why) = verify_previous(chain, config, earlier).await?
     {
         return Ok(Outcome::fail("previous settlement", why));
     }
@@ -171,35 +173,35 @@ async fn price_mismatch<C: ChainClient>(
     Ok(Some(Outcome::fail("price", detail)))
 }
 
-/// The previous epoch's payout lines, recomputed from its summary and what the epoch that paid it
-/// credited (`credits_at`: the row's share, never a stake change): the carried balances this close
-/// starts from are checked, not taken from the signer (signer Codex pass 1). `Err` with the reason
-/// when they do not hold.
+/// The payout lines of the summary this close follows, recomputed from that summary and what the
+/// epoch that paid it credited its validator's row (`credits_at`: the row's share, never a stake
+/// change): the carried balances this close starts from are checked, not taken from the signer
+/// (signer Codex pass 1). `Err` with the reason when they do not hold.
 async fn verify_previous<C: ChainClient>(
-    store: &Store,
     chain: &C,
     config: &EpochConfig,
-    key: i64,
+    earlier: &Earlier,
 ) -> Result<Result<(), String>, AuditError> {
-    let stored = store.summary_at(key).await?.ok_or(AuditError::NoSummary(key))?;
+    let stored = &earlier.summary;
     let summary = EpochSummary::parse(&stored.bytes)
         .map_err(|_| EpochError::Corrupt("a stored summary does not parse"))?;
     if summary.miners.is_empty() {
         return Ok(Ok(()));
     }
-    let rows = store.payout_rows(key).await?;
+    let rows = &earlier.payouts;
     if rows.len() != summary.miners.len() {
         return Ok(Err("payout lines are not the summary's lines".into()));
     }
+    let (netuid, validator) = (config.netuid, &earlier.validator);
     let Some(paid_at) =
-        paying_boundary(chain, config.netuid, summary.claim_epoch.end(), &config.validator).await?
+        paying_boundary(chain, netuid, summary.claim_epoch.end(), validator).await?
     else {
         return Ok(Err("the previous epoch has not been paid".into()));
     };
-    let credits = credits_at(chain, config.netuid, &config.validator, &summary, paid_at).await?;
+    let credits = credits_at(chain, netuid, validator, &summary, paid_at).await?;
     let mut lines: Vec<_> = summary.miners.iter().zip(&credits).collect();
     lines.sort_unstable_by_key(|(line, _)| line.hotkey);
-    for ((line, (_, credit)), (hash, row)) in lines.into_iter().zip(&rows) {
+    for ((line, (_, credit)), (hash, row)) in lines.into_iter().zip(rows) {
         if *hash != stored.hash || row.hotkey != line.hotkey || row.claim != line.claim {
             return Ok(Err("a payout line does not match its summary line".into()));
         }
@@ -222,8 +224,8 @@ pub struct Subject {
 }
 
 /// Signs and stores the verdict for `outcome` on `subject`.
-pub async fn record_verdict(
-    store: &Store,
+pub async fn record_verdict<S: EpochSource>(
+    store: &S,
     auditor: &SigningKey,
     subject: Subject,
     outcome: &Outcome,
@@ -237,9 +239,19 @@ pub async fn record_verdict(
     };
     let signature = auditor.sign(&Verdict::signed_bytes(key, &hash, ok)).to_vec();
     let verdict = Verdict { key, hash, ok, reason, signature };
-    store.insert_verdict(&verdict, now_ms).await?;
-    debug_assert!(verdict.ok == outcome.is_ok());
-    Ok(verdict)
+    // What stands on the summary: this verdict, or a later audit's that was stored before it.
+    Ok(store.insert_verdict(&verdict, now_ms).await?)
+}
+
+/// `outcome`, when `stands` (the ledger's answer to its verdict's write) says the same of the
+/// summary. The ledger keeps a verdict only when it was signed after the latest it holds, so the
+/// answer may be a later audit's: then this audit decided nothing, and says so instead of ok.
+pub fn standing(outcome: Outcome, stands: &Verdict) -> Result<Outcome, AuditError> {
+    if stands.ok == outcome.is_ok() {
+        Ok(outcome)
+    } else {
+        Err(AuditError::Superseded { ok: stands.ok })
+    }
 }
 
 /// Whether `verdict` is an `ok` signed by `auditor`: the only thing that lets a real row out.

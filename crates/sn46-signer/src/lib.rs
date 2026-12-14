@@ -25,11 +25,11 @@ pub mod start;
 pub mod submit;
 pub mod watchdog;
 
-/// What the primary signer works with.
+/// What the primary signer works with: the ledger as its validator sees it (`S`, an
+/// `sn46_epoch::source::EpochSource`) and the chain (`C`).
 #[derive(Debug)]
-pub struct Signer<C> {
-    pub ledger: sn46_ledger::Ledger,
-    pub store: sn46_epoch::store::Store,
+pub struct Signer<C, S> {
+    pub source: S,
     pub chain: C,
     pub config: sn46_epoch::close::EpochConfig,
     /// Signs summaries (ed25519).
@@ -84,12 +84,6 @@ impl SignerError {
             )) => Some(item),
             _ => None,
         }
-    }
-}
-
-impl From<sn46_ledger::LedgerError> for SignerError {
-    fn from(e: sn46_ledger::LedgerError) -> Self {
-        Self::Ledger(e.to_string())
     }
 }
 

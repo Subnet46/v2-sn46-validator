@@ -7,9 +7,10 @@ use std::io::Write as _;
 use std::process::ExitCode;
 
 use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, TaoQuotes};
-use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict};
+use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict, standing};
 use sn46_chain::live::LiveChain;
 use sn46_epoch::deploy::{Deployment, hex32};
+use sn46_epoch::source::EpochSource as _;
 use sn46_epoch::store::Store;
 use sn46_hop::crypto::SigningKey;
 use sn46_log::Level;
@@ -90,6 +91,7 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
     let auditor = SigningKey::from_seed(&hex32(&seed_text).map_err(|e| e.to_string())?)
         .map_err(|_| "the auditor key does not load".to_owned())?;
     let store = Store::connect(&deploy.ledger_url, 2).map_err(|e| e.to_string())?;
+    let store = store.source(config.validator);
     let pair = read_only_keypair().ok_or("keypair")?;
     let chain = connect_chain(&deploy, pair, log).await?;
     let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;
@@ -102,9 +104,11 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
     if force_fail {
         outcome = Outcome::Fail { why: "forced", detail: "forced by --force-fail (dev)".into() };
     }
-    record_verdict(&store, &auditor, Subject { key, hash }, &outcome, now().get())
+    let stands = record_verdict(&store, &auditor, Subject { key, hash }, &outcome, now().get())
         .await
         .map_err(|e| e.to_string())?;
+    // The log and the exit follow what stands in the ledger, not what was sent to it.
+    let outcome = standing(outcome, &stands).map_err(|e| e.to_string())?;
     // The log names the epoch by its key block (a one-block id always builds).
     let block = Block::new(u64::try_from(key).unwrap_or(0));
     if let Some(epoch) = EpochId::new(config.network, config.netuid, block, block) {

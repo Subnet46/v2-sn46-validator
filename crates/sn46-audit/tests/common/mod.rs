@@ -1,5 +1,6 @@
 //! A fresh, migrated ledger database per test on the throwaway Postgres of the ledger's
-//! `scripts/test-pg.sh`, a fake chain with a burn UID, our validator and one miner, and a close
+//! `scripts/test-pg.sh`, read and written as control's ledger endpoint does (the role
+//! `sn46_feed`, ADR 0026), a fake chain with a burn UID, our validator and one miner, and a close
 //! made the way the signer makes one. Without `SN46_LEDGER_TEST_URL` (an admin URL) every
 //! database test prints SKIPPED and passes.
 #![allow(
@@ -14,8 +15,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use sn46_chain::fake::{FakeChain, FakeSubnet};
 use sn46_chain::{Neuron, Runtime, SubnetParams};
+use sn46_epoch::boundary::record_boundary;
 use sn46_epoch::close::{Closing, EpochConfig, gather};
-use sn46_epoch::store::{Store, StoredSummary};
+use sn46_epoch::source::{EpochSource, StoredSummary};
+use sn46_epoch::store::{PgSource, Store};
 use sn46_epoch::view::PoolPrice;
 use sn46_epoch::{epoch_between, key_of};
 use sn46_hop::crypto::SigningKey;
@@ -50,12 +53,11 @@ payout = { prompt = 1, cached = 0, completion = 0 }
 pub struct TestDb {
     /// As the database owner: fills the ledger like routers do.
     pub ledger: sn46_ledger::Ledger,
-    /// As `sn46_validator`, the signer's role: its watermark and its store.
-    pub val_ledger: sn46_ledger::Ledger,
+    /// As control's ledger endpoint, the role `sn46_feed`: what the signer and the auditor read
+    /// and write goes through it.
     pub store: Store,
-    /// As `sn46_audit`, the auditor's role.
-    pub audit_store: Store,
     pub url: String,
+    feed_url: String,
     admin: String,
     name: String,
 }
@@ -77,24 +79,11 @@ impl TestDb {
         let (base, _) = admin.rsplit_once('/').unwrap();
         let url = format!("{base}/{name}");
         sn46_ledger::db::migrate(&url).await.unwrap();
-        // Login users in the real group roles, so a missing grant fails here as in production.
-        for (user, role) in [("sn46_t_validator", "sn46_validator"), ("sn46_t_audit", "sn46_audit")]
-        {
-            let create = format!(
-                "DO $$ BEGIN CREATE ROLE {user} LOGIN PASSWORD 't' IN ROLE {role}; \
-                 EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
-            );
-            diesel::sql_query(create).execute(&mut conn).await.unwrap();
-        }
-        let as_user = |user: &str| {
-            let (_, host) = url.split_once('@').unwrap();
-            format!("postgres://{user}:t@{host}")
-        };
         let ledger = sn46_ledger::Ledger::connect(&url, 8).unwrap();
-        let val_ledger = sn46_ledger::Ledger::connect(&as_user("sn46_t_validator"), 4).unwrap();
-        let store = Store::connect(&as_user("sn46_t_validator"), 4).unwrap();
-        let audit_store = Store::connect(&as_user("sn46_t_audit"), 4).unwrap();
-        let db = Self { ledger, val_ledger, store, audit_store, url, admin, name };
+        // With the endpoint's grants and no others, so a missing grant fails here as there.
+        let feed_url = format!("{url}?options=-c%20role%3Dsn46_feed");
+        let store = Store::connect(&feed_url, 4).unwrap();
+        let db = Self { ledger, store, url, feed_url, admin, name };
         db.sql(&format!(
             "INSERT INTO ledger.rate_cards VALUES (1, convert_to('{}', 'UTF8'), 0)",
             RATES.replace('\'', "''")
@@ -123,10 +112,19 @@ impl TestDb {
         self.ledger.settle_batch(&batch, UnixMillis::new(NOW)).await.unwrap();
     }
 
+    /// The ledger as our validator sees it through the endpoint.
+    pub fn source(&self) -> PgSource {
+        self.store.source(Hotkey::from_public_key(VALIDATOR))
+    }
+
+    /// Control's boundary job: the watermark of the epoch `key` and its work set, recorded once.
+    pub async fn boundary(&self, key: i64) {
+        let mut feed = AsyncPgConnection::establish(&self.feed_url).await.unwrap();
+        record_boundary(&mut feed, key, NOW).await.unwrap();
+    }
+
     pub async fn finish(self) {
         drop(self.store);
-        drop(self.audit_store);
-        drop(self.val_ledger);
         drop(self.ledger);
         let mut conn = AsyncPgConnection::establish(&self.admin).await.unwrap();
         let _ = diesel::sql_query(format!("DROP DATABASE {} WITH (FORCE)", self.name))
@@ -257,22 +255,23 @@ pub async fn last_epoch(fake: &FakeChain) -> EpochId {
     epoch_between(Network::Local, NETUID, previous, end).unwrap()
 }
 
-/// Closes `claim` the way the signer does: watermark, facts, summary, signature, store.
+/// Closes `claim` the way the signer does: the boundary's watermark, facts, summary, signature,
+/// store.
 pub async fn close_like_the_signer(db: &TestDb, fake: &FakeChain, claim: EpochId) -> StoredSummary {
     let client = fake.client(Hotkey::from_public_key(VALIDATOR));
     let key = key_of(&claim).unwrap();
-    let to_seq = db.ledger.epoch_watermark().await.unwrap();
-    db.store.record_watermark(key, to_seq, NOW).await.unwrap();
-    let closing = Closing { claim, to_seq, price: PRICE };
-    let facts = gather(&db.store, &client, &config(), closing).await.unwrap();
+    db.boundary(key).await;
+    let source = db.source();
+    let watermark = source.watermark_at(key).await.unwrap().unwrap();
+    let closing = Closing { claim, watermark, price: PRICE };
+    let facts = gather(&source, &client, &config(), closing).await.unwrap();
     let built = build_summary(&facts.context(), facts.miners.clone()).unwrap();
     let stored = StoredSummary {
         key,
         hash: summary_hash(&built.summary),
-        previous: facts.previous_key.map(|_| facts.previous),
+        previous: facts.predecessor(),
         bytes: built.summary.to_bytes(),
         signature: sign_summary(&signer_key(), &built.summary).to_vec(),
     };
-    db.store.store_summary(&stored).await.unwrap();
-    stored
+    source.store_summary(&stored).await.unwrap()
 }

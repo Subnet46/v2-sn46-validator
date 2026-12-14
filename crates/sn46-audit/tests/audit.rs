@@ -7,7 +7,7 @@ mod common;
 use common::{TestDb, auditor_key, chain, close_like_the_signer, config, last_epoch, signer_key};
 use sn46_audit::{Outcome, Subject, audit_epoch, record_verdict, verdict_is_ok};
 use sn46_chain::ChainClient;
-use sn46_epoch::store::StoredSummary;
+use sn46_epoch::source::{EpochSource, PayoutRow, StoredSummary};
 use sn46_hop::signed::{sign_summary, summary_hash};
 use sn46_types::epoch::{ConsensusMode, EpochSummary};
 use sn46_types::ids::Hotkey;
@@ -23,12 +23,12 @@ async fn an_honest_close_is_audited_ok_and_the_signed_verdict_lets_the_row_out()
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), stored.key, common::expected(&signer))
+        audit_epoch(&db.source(), &client, &config(), stored.key, common::expected(&signer))
             .await
             .unwrap();
     assert_eq!(outcome, Outcome::Ok { lines: 1 });
     let verdict = record_verdict(
-        &db.audit_store,
+        &db.source(),
         &auditor_key(),
         Subject { key: stored.key, hash: stored.hash },
         &outcome,
@@ -38,9 +38,25 @@ async fn an_honest_close_is_audited_ok_and_the_signed_verdict_lets_the_row_out()
     .unwrap();
     assert!(verdict_is_ok(&verdict, &auditor_key().public_key()));
     assert!(!verdict_is_ok(&verdict, &signer), "only the auditor's key counts");
-    let read = db.store.verdict(stored.key, &stored.hash).await.unwrap().unwrap();
+    let read = db.source().verdict(stored.key, &stored.hash).await.unwrap().unwrap();
     assert_eq!(read, verdict);
     db.finish().await;
+}
+
+/// The payout line of `summary`'s one miner as the signer would write it: a claim of 1,000,
+/// `credited` of it paid, the rest carried on (the ledger stores no line that does not add up).
+async fn settle_as(db: &TestDb, summary: &StoredSummary, credited: u64) {
+    let owed = |units| sn46_types::units::Owed::new(sn46_types::units::Units::new(units));
+    let row = PayoutRow {
+        uid: sn46_types::ids::Uid::new(5),
+        hotkey: Hotkey::from_public_key(common::MINER),
+        claim: owed(1_000),
+        credited: sn46_types::units::Units::new(credited),
+        carried: owed(1_000 - credited),
+        dust_written_off: owed(0),
+        idle_epochs: Some(0),
+    };
+    db.source().store_payouts(summary.key, &summary.hash, &[row]).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -56,21 +72,14 @@ async fn a_summary_the_ledger_does_not_give_or_the_signer_did_not_sign_fails() {
     // Signed by another key: refused before anything is read.
     let stranger = sn46_hop::crypto::SigningKey::from_seed(&[99; 32]).unwrap().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), honest.key, common::expected(&stranger))
+        audit_epoch(&db.source(), &client, &config(), honest.key, common::expected(&stranger))
             .await
             .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "signature", .. }), "{outcome:?}");
     // A summary claiming more than the ledger holds, properly signed, stored for the next epoch.
     fake.advance(fake.blocks_to_epoch());
     let next = last_epoch(&fake).await;
-    db.sql(&format!(
-        "INSERT INTO validator.epoch_payouts VALUES ({}, 5, '\\x{}', 1000, 0, 1000, 0, '\\x{}')",
-        honest.key,
-        "07".repeat(32),
-        sn46_epoch::deploy::to_hex(&honest.hash)
-    ))
-    .await
-    .unwrap();
+    settle_as(&db, &honest, 0).await;
     let mut forged = close_like_the_signer(&db, &fake, next).await;
     let mut summary = EpochSummary::parse(&forged.bytes).unwrap();
     let line = summary.miners.first_mut().unwrap();
@@ -82,9 +91,9 @@ async fn a_summary_the_ledger_does_not_give_or_the_signer_did_not_sign_fails() {
         ..forged
     };
     db.sql(&format!("DELETE FROM validator.summaries WHERE epoch = {}", forged.key)).await.unwrap();
-    db.store.store_summary(&forged).await.unwrap();
+    db.source().store_summary(&forged).await.unwrap();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), forged.key, common::expected(&signer))
+        audit_epoch(&db.source(), &client, &config(), forged.key, common::expected(&signer))
             .await
             .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "recomputed", .. }), "{outcome:?}");
@@ -100,20 +109,14 @@ async fn a_carried_balance_the_credits_do_not_leave_fails_the_next_audit() {
     fake.advance(fake.blocks_to_epoch());
     let first = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
     fake.advance(fake.blocks_to_epoch());
-    // The signer wrote 5,000 carried where nothing was credited on a 1,000 claim.
-    db.sql(&format!(
-        "INSERT INTO validator.epoch_payouts VALUES ({}, 5, '\\x{}', 1000, 0, 5000, 0, '\\x{}')",
-        first.key,
-        "07".repeat(32),
-        sn46_epoch::deploy::to_hex(&first.hash)
-    ))
-    .await
-    .unwrap();
+    // The signer wrote 400 credited and 600 carried on a 1,000 claim the chain credited
+    // nothing of: the line adds up, and is not what the chain says.
+    settle_as(&db, &first, 400).await;
     let next = close_like_the_signer(&db, &fake, last_epoch(&fake).await).await;
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), next.key, common::expected(&signer))
+        audit_epoch(&db.source(), &client, &config(), next.key, common::expected(&signer))
             .await
             .unwrap();
     assert!(matches!(outcome, Outcome::Fail { why: "previous settlement", .. }), "{outcome:?}");
@@ -213,8 +216,7 @@ async fn audit_on_card(
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
     let outcome =
-        audit_epoch(&db.audit_store, &client, &config(), stored.key, common::expected(&signer))
-            .await;
+        audit_epoch(&db.source(), &client, &config(), stored.key, common::expected(&signer)).await;
     db.finish().await;
     match outcome.unwrap() {
         Outcome::Ok { .. } => Some(Ok(())),
@@ -235,10 +237,10 @@ async fn the_pool_is_valued_at_the_moving_price_and_the_auditor_checks_it_agains
     assert_eq!(summary.pool.units_per_alpha(), common::UNITS_PER_ALPHA * 2);
     let client = fake.client(Hotkey::from_public_key(common::VALIDATOR));
     let signer = signer_key().public_key();
-    let config = config();
+    let (config, source) = (config(), db.source());
     let audit = |cents| {
         let expected = sn46_audit::Expected { signer: &signer, tao_usd_cents: cents };
-        audit_epoch(&db.audit_store, &client, &config, stored.key, expected)
+        audit_epoch(&source, &client, &config, stored.key, expected)
     };
     assert_eq!(audit(Some(common::TAO_CENTS)).await.unwrap(), Outcome::Ok { lines: 1 });
     // A quote twice the signer's, or none at all: the price is not checked, the audit fails.

@@ -23,6 +23,7 @@ use std::time::Duration;
 use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, QuoteCache, TaoQuotes};
 use sn46_chain::live::LiveChain;
 use sn46_epoch::deploy::{Deployment, hex32};
+use sn46_epoch::source::EpochSource;
 use sn46_epoch::store::Store;
 use sn46_hop::crypto::SigningKey;
 use sn46_log::Level;
@@ -230,15 +231,14 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     };
     let pair = hotkey_pair(&deploy)?;
     let hotkey = Hotkey::from_public_key(pair.public_key().0);
-    let bad_url = |e: String| Stop::config(format!("ledger_url: {e}"));
-    let ledger =
-        sn46_ledger::Ledger::connect(&deploy.ledger_url, 4).map_err(|e| bad_url(e.to_string()))?;
-    let store = Store::connect(&deploy.ledger_url, 4).map_err(|e| bad_url(e.to_string()))?;
-    probe_ledger(&store).await;
+    let store = Store::connect(&deploy.ledger_url, 4)
+        .map_err(|e| Stop::config(format!("ledger_url: {e}")))?;
+    let source = store.source(config.validator);
+    probe_ledger(&source).await;
     let chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
-    let signer = Signer { ledger, store, chain, config, key, auditor: auditor_key, hotkey };
+    let signer = Signer { source, chain, config, key, auditor: auditor_key, hotkey };
     let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
     let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
     let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
@@ -368,8 +368,8 @@ async fn check_hotkey(
 
 /// One read of the ledger at start, so a wrong `ledger_url` shows up in the first lines of the
 /// log. The signer runs on either way: the burn row it owes at start does not wait for the ledger.
-async fn probe_ledger(store: &Store) {
-    match tokio::time::timeout(LEDGER_PROBE, store.summary_at(0)).await {
+async fn probe_ledger(source: &impl EpochSource) {
+    match tokio::time::timeout(LEDGER_PROBE, source.summary_at(0)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => complain(&format!("ledger_url: {e}; starting anyway, retried every tick")),
         Err(_) => complain(&format!(

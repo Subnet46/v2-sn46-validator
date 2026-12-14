@@ -16,6 +16,7 @@ use sn46_audit::price::QuoteCache;
 use sn46_chain::{
     ChainClient, ClientError, Committed, Landed, Metagraph, Refusal, commit_for_next_boundary,
 };
+use sn46_epoch::source::EpochSource;
 use sn46_epoch::view::{PoolPrice, paying_boundary, payout_metagraph};
 use sn46_epoch::{epoch_between, key_of};
 use sn46_log::events::EpochEvent;
@@ -57,8 +58,8 @@ struct Sent {
 
 /// The primary's state between ticks.
 #[derive(Debug)]
-pub struct Primary<C, A> {
-    pub signer: Signer<C>,
+pub struct Primary<C, S, A> {
+    pub signer: Signer<C, S>,
     pub auditor: A,
     pub faults: Faults,
     /// The TAO/USD quote a fresh close values its pool at.
@@ -125,9 +126,9 @@ const fn too_fast(e: &SignerError) -> bool {
     matches!(e, SignerError::Chain(ClientError::Refused(Refusal::TooFast)))
 }
 
-impl<C: ChainClient, A: Auditor> Primary<C, A> {
+impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     pub fn new(
-        signer: Signer<C>,
+        signer: Signer<C, S>,
         auditor: A,
         faults: Faults,
         price: QuoteCache,
@@ -268,7 +269,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         }
         let key = key_of(&claim)?;
         let hash = sent.closed.stored.hash;
-        let store = &self.signer.store;
+        let store = &self.signer.source;
         // Only the stored verdict here: an audit (minutes) waits until the owed burn is written.
         let ok = audited_ok(store, &self.signer.auditor, key, &hash).await.unwrap_or(false);
         if let Some(sent) = self.sent.take() {
@@ -309,14 +310,13 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         if self.sent.is_some() || self.planned.is_some() {
             return Ok(());
         }
-        let store = &self.signer.store;
-        if let Some(latest) = store.summary_before(i64::MAX).await? {
+        let store = &self.signer.source;
+        if let Some(latest) = store.latest_summary().await? {
             let summary = EpochSummary::parse(&latest.bytes)
                 .map_err(|_| SignerError::Ledger("a stored summary does not parse".into()))?;
-            if !summary.miners.is_empty() && !store.settled(latest.key).await? {
+            if !summary.miners.is_empty() && store.payout_rows(latest.key).await?.is_empty() {
                 let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
-                let closed =
-                    close_epoch(&self.signer, summary.claim_epoch, price, now().get()).await?;
+                let closed = close_epoch(&self.signer, summary.claim_epoch, price).await?;
                 if closed.stored.hash != latest.hash {
                     return Err(SignerError::OtherSummaryStored);
                 }
@@ -358,8 +358,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         let claim = epoch_between(config.network, config.netuid, previous, epoch)
             .ok_or(SignerError::Ledger("an epoch of no blocks".into()))?;
         let cents = self.price.current(std::time::Instant::now()).await?;
-        let closed =
-            close_epoch(&self.signer, claim, PoolPrice::TaoUsdCents(cents), now().get()).await?;
+        let closed = close_epoch(&self.signer, claim, PoolPrice::TaoUsdCents(cents)).await?;
         let total =
             closed.summary.miners.iter().fold(sn46_types::units::Owed::ZERO, |sum, l| {
                 sum.checked_add(l.claim).unwrap_or(sum)
@@ -377,7 +376,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         // The close is stored: whatever the audit does, it is planned (as burn when the audit
         // cannot run) so it is sent and settled; else every later close waits for it forever.
         let audited = self.auditor.audit(key, self.faults.force_fail_audit).await;
-        let store = &self.signer.store;
+        let store = &self.signer.source;
         let ok = match audited {
             Ok(()) => audited_ok(store, &self.signer.auditor, key, &closed.stored.hash).await,
             Err(_) => Ok(false),
@@ -532,7 +531,7 @@ impl<C: ChainClient, A: Auditor> Primary<C, A> {
         };
         let hash = planned.closed.stored.hash;
         if self.auditor.audit(key, self.faults.force_fail_audit).await.is_ok() {
-            let store = &self.signer.store;
+            let store = &self.signer.source;
             let verdict = audited_ok(store, &self.signer.auditor, key, &hash);
             planned.audited_ok = tokio::time::timeout(VERDICT_LIMIT, verdict)
                 .await
