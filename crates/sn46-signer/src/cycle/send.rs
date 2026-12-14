@@ -5,7 +5,7 @@ use sn46_chain::{ChainClient, ClientError, Committed, Landed, Refusal, commit_fo
 use sn46_epoch::source::EpochSource;
 use sn46_epoch::view::payout_metagraph;
 use sn46_log::events::EpochEvent;
-use sn46_payout::submit::{SubmitContext, check_before_submit, read_back};
+use sn46_payout::submit::read_back;
 use sn46_payout::summary::Standing;
 use sn46_types::epoch::WeightRow;
 use sn46_types::ids::{Block, Hotkey, Uid};
@@ -15,6 +15,7 @@ use super::report::{Outcome, Step, TickReport, Wait};
 use super::state::{Audit, BurnWay, Planned};
 use super::{Primary, now};
 use crate::SignerError;
+use crate::burn::checked_row;
 use crate::gate::{Gate, Plan, plan};
 use crate::submit::{ReadBack, commit_plan, restore_burn, set_and_read_back};
 
@@ -178,7 +179,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             ours: self.signer.hotkey,
             payees: &payees,
         };
-        let plan = plan(&gate).map_err(SignerError::BurnRefused)?;
+        let plan = plan(&gate)?;
         if let Plan::Burn { why, .. } = &plan {
             self.log
                 .log(now(), &EpochEvent::CheckFailed { epoch: summary.claim_epoch, check: why });
@@ -213,25 +214,12 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         Ok(read_back(burn, &chain.weights_at(netuid, us, last).await?).is_ok())
     }
 
-    /// The burn row, through the P8 checks before any write: a burn UID not the owner's, or ours
-    /// while we are not the subnet owner hotkey, would pay someone (as the watchdog checks its
-    /// own).
+    /// The burn row as the chain's mode and metagraph take it now, or nothing.
     async fn burn_row(&self) -> Result<WeightRow, SignerError> {
         let netuid = self.signer.config.netuid;
         let mode = self.signer.chain.subnet(netuid).await?.mode;
-        let burn = WeightRow::all_burn(mode, self.signer.config.burn_uid);
         let graph = self.graph().await?;
-        let us =
-            graph.uid_of(&self.signer.hotkey).ok_or(SignerError::Chain(ClientError::NoNeuron))?;
-        let metagraph = payout_metagraph(&graph)?;
-        let context = SubmitContext {
-            submitter: us,
-            submitter_is_owner_hotkey: graph.is_owner_hotkey(&self.signer.hotkey),
-            mode,
-            metagraph: &metagraph,
-        };
-        check_before_submit(&burn, &context).map_err(SignerError::BurnRefused)?;
-        Ok(burn)
+        Ok(checked_row(mode, self.signer.config.burn_uid, &graph, &self.signer.hotkey)?)
     }
 
     async fn send(&mut self, planned: &Planned, commit_reveal: bool) -> Result<Sent, SignerError> {

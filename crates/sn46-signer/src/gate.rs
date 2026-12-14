@@ -9,6 +9,8 @@ use sn46_payout::summary::Metagraph;
 use sn46_types::epoch::{ConsensusMode, WeightRow};
 use sn46_types::ids::{Hotkey, Uid};
 
+use crate::burn::{BurnRefused, checked_row};
+
 /// Mode A sends a real row only with at least this many thousandths of the validating stake:
 /// under Yuma a row backed by less loses to a conflicting one and can send both pools to
 /// stakers (experiment B, P5).
@@ -76,16 +78,15 @@ pub fn stake_share_permille(chain: &ChainGraph, ours: &Hotkey) -> u32 {
 }
 
 /// The plan for this epoch, or the refusal of the burn row itself (then nothing is sent).
-pub fn plan(gate: &Gate<'_>) -> Result<Plan, SubmitRefusal> {
-    let submitter = gate.chain.uid_of(&gate.ours).ok_or(SubmitRefusal::BurnUidIsSubmitter)?;
+pub fn plan(gate: &Gate<'_>) -> Result<Plan, BurnRefused> {
+    let burn = checked_row(gate.mode, gate.burn_uid, gate.chain, &gate.ours)?;
+    let submitter = gate.chain.uid_of(&gate.ours).ok_or(BurnRefused::NotRegistered)?;
     let context = SubmitContext {
         submitter,
         submitter_is_owner_hotkey: gate.chain.is_owner_hotkey(&gate.ours),
         mode: gate.mode,
         metagraph: gate.metagraph,
     };
-    let burn = WeightRow::all_burn(gate.mode, gate.burn_uid);
-    check_before_submit(&burn, &context)?;
     let burn_for = |why| Ok(Plan::Burn { row: burn.clone(), why });
     if !gate.audited_ok {
         return burn_for("audit");

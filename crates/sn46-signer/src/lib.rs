@@ -7,6 +7,7 @@
 //!   built, signed and stored;
 //! - [`cycle::audit`]: run the independent auditor as its own process and read its signed verdict;
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
+//! - [`burn`]: the burn row, built and checked in one place for every writer of it;
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
 //! - [`cycle::settle`]: after the row paid, the credits settled against the claim epoch, rest
 //!   carried;
@@ -18,6 +19,7 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in release builds");
 
+pub mod burn;
 pub mod cycle;
 pub mod gate;
 pub mod start;
@@ -52,8 +54,8 @@ pub enum SignerError {
     EmptyEpoch,
     #[error("a stored summary does not parse")]
     StoredSummaryUnreadable,
-    #[error("the burn row is refused by the pre-submit checks: {0}")]
-    BurnRefused(sn46_payout::submit::SubmitRefusal),
+    #[error("the burn row is refused: {0}")]
+    BurnRefused(#[from] burn::BurnRefused),
     #[error("no watermark is recorded for the epoch yet")]
     NoWatermark,
     #[error("the chain's credits do not form a credit list: {0}")]

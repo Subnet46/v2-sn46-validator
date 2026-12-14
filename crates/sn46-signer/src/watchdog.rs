@@ -17,10 +17,9 @@ use sn46_chain::{
     ChainClient, ClientError, REVEAL_LAG_MAX, SubnetParams, blocks_to_boundary,
     commit_for_next_boundary,
 };
-use sn46_epoch::view::payout_metagraph;
-use sn46_payout::submit::{SubmitContext, check_before_submit};
-use sn46_types::epoch::WeightRow;
 use sn46_types::ids::{Block, Hotkey, Netuid, Uid};
+
+use crate::burn::{BurnRefused, checked_row};
 
 /// On mainnet the watchdog acts 200 blocks (40 minutes) before the boundary (PRD P6).
 pub const DEAD_MAN_MARGIN_BLOCKS: u64 = 200;
@@ -98,19 +97,16 @@ pub async fn watch_with<C: ChainClient>(
         *known = Some((now_us, epoch));
         return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
     }
-    let burn = WeightRow::all_burn(params.mode, burn_uid);
-    let metagraph = payout_metagraph(&graph).map_err(|_| ClientError::Decode("metagraph"))?;
-    let context = SubmitContext {
-        submitter: us,
-        submitter_is_owner_hotkey: graph.is_owner_hotkey(ours),
-        mode: params.mode,
-        metagraph: &metagraph,
-    };
-    if check_before_submit(&burn, &context).is_err() {
+    let burn = match checked_row(params.mode, burn_uid, &graph, ours) {
+        Ok(burn) => burn,
+        Err(BurnRefused::NotRegistered) => return Err(ClientError::NoNeuron),
+        Err(BurnRefused::Metagraph(_)) => return Err(ClientError::Decode("metagraph")),
         // A burn UID not the owner's, or ours while we are not the owner hotkey: burning there
         // would pay someone.
-        return Err(ClientError::Decode("the burn row is refused by the P8 checks"));
-    }
+        Err(BurnRefused::Check(_)) => {
+            return Err(ClientError::Decode("the burn row is refused by the P8 checks"));
+        }
+    };
     if params.commit_reveal {
         commit_for_next_boundary(chain, netuid, &burn).await?;
     } else {
