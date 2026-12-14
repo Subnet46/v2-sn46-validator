@@ -1,0 +1,29 @@
+# /etc/sn46/updater.toml: the validator updater's settings. Every field is optional; without
+# the file every default below applies. The control URL and the fleet root key are built in
+# (`--control`, `--root` override them; a release build takes only an https control URL).
+
+# Version directories (<install_dir>/<version>/), the `current` link the signer units run
+# (ExecStart=<install_dir>/current/sn46-signer ...), and updater/{current,previous}.
+# install_dir = "/opt/sn46/validator"
+
+# Which units the updater restarts, signer first. Default: those of sn46-signer and
+# sn46-watchdog that are enabled (`systemctl is-enabled`), asked each round.
+# units = ["sn46-signer", "sn46-watchdog"]
+
+# Hosts spread a release over this many seconds after its not_before, each at its own offset
+# (sha256 of the validator hotkey). At most a week. `sn46-updater --now` skips it once.
+# spread_secs = 7200
+
+# The download command; {url} and {out} are replaced. It must bound time and size itself.
+# fetch_cmd = ["curl", "-fsSL", "--proto", "=https", "--max-time", "300",
+#              "--max-filesize", "1073741824", "-o", "{out}", "{url}"]
+
+# Only the `validator_hotkey` (ss58) string is read from this file, for the spread offset. No
+# key file is ever read.
+# validator_hotkey_file = "/etc/sn46/signer.toml"
+
+# The absolute end of a probation, in seconds from the restart onto a release: one that has
+# decided no boundary (close, audit and send) by then is rolled back. The default is the
+# built-in 6 h epoch plus a boundary's deadline and cannot be raised; a chain with shorter
+# epochs sets a shorter one.
+# probation_max_secs = 24090

@@ -190,3 +190,102 @@ fn the_line_says_since_when_rounds_fail_until_one_goes_through() {
     w.check_end(8, false, false, None);
     assert_eq!(w.text(), format!("v3 {} watchdog wait 8 err 8 0 0 2 - -\n", hex()));
 }
+
+/// The updater reads what the signer and the watchdog write, in every phase, and judges by the
+/// same bounds the units keep.
+#[tokio::test]
+async fn the_updater_parses_every_report_the_units_write() {
+    use sn46_signer::cycle::report::{Step, Unsent};
+    use sn46_types::ids::{Block, EpochId};
+    use sn46_updater::report::{
+        Activity, Boundary as Named, Decided, Outcome as Word, Report as Read, Sent,
+    };
+    use sn46_updater::state::Unit;
+    let read = |r: &Report| Read::parse(&r.text()).unwrap();
+    let mut primary = Report::new(REV, Role::Primary, 10);
+    let first = read(&primary);
+    assert_eq!(
+        (first.rev, first.unit, first.activity, first.last, first.boundary, first.restart_ok),
+        (REV, Unit::Signer, Activity::Wait, None, None, false)
+    );
+    primary.begin(20);
+    assert_eq!(read(&primary).activity, Activity::Busy);
+    primary.overrun(25);
+    let overran = read(&primary);
+    assert_eq!((overran.last, overran.failing_since_ms), (Some((Word::Err, 25)), Some(25)));
+    // A real boundary: closed and audited, the row waiting for the rate limit, then sent.
+    let w = World::mem();
+    let mut p = at_a_boundary(&w).await;
+    primary.tick_end(30, &w.report(&mut p).await, false);
+    let epoch = w.latest_epoch().await.end().get();
+    let ok = Some(Word::Ok);
+    let waiting = Decided::Signer { close: ok, audit: ok, send: None };
+    let got = read(&primary);
+    assert_eq!(got.boundary, Some(Named { epoch, decided: waiting }));
+    assert_eq!((got.last, got.boundary.unwrap().verdict()), (Some((Word::Ok, 30)), None));
+    w.fake.advance(6);
+    primary.tick_end(40, &w.report(&mut p).await, true);
+    let got = read(&primary);
+    assert_eq!(got.boundary.unwrap().verdict(), Some(Word::Ok));
+    assert!(got.restart_ok);
+    // A row given up as unsent is read as decided, and passes nothing.
+    let (config, next) = (world::common::config(), epoch + 360);
+    let (start, end) = (Block::new(epoch + 1), Block::new(next));
+    let later = EpochId::new(config.network, config.netuid, start, end);
+    let send = Step { epoch: later, outcome: Outcome::Unsent(Unsent::TooLate) };
+    let unsent = TickReport { send, ..TickReport::default() };
+    primary.tick_end(50, &unsent, true);
+    let got = read(&primary);
+    let decided = Decided::Signer { close: None, audit: None, send: Some(Sent::Unsent) };
+    assert_eq!(got.boundary, Some(Named { epoch: next, decided }));
+    assert_eq!(got.boundary.unwrap().verdict(), None);
+    let mut dog = Report::new([0; 20], Role::Watchdog, 1);
+    dog.begin(2);
+    assert_eq!((read(&dog).unit, read(&dog).activity), (Unit::Watchdog, Activity::Busy));
+    dog.check_end(3, true, true, Some((7_200, true)));
+    let decided = Decided::Watchdog(Word::Ok);
+    assert_eq!(read(&dog).boundary, Some(Named { epoch: 7_200, decided }));
+    // One set of bounds on both sides.
+    use sn46_signer::health::{RECONNECT_AFTER, START_MAX, TICK, TICK_MAX, WATCH};
+    assert_eq!(u128::from(sn46_updater::TICK_MAX_MS), TICK_MAX.as_millis());
+    assert_eq!(u128::from(sn46_updater::START_MAX_MS), START_MAX.as_millis());
+    // The updater's bound on failing rounds is made of this side's periods.
+    assert_eq!(u128::from(sn46_updater::ROUND_PERIOD_MAX_MS), WATCH.max(TICK).as_millis());
+    assert_eq!(sn46_updater::RECONNECT_AFTER, u64::from(RECONNECT_AFTER));
+}
+
+/// The process systemd starts after a tick overrun (exit 75) says how many of its revision went
+/// that way: systemd forgets how the one before ended once the next runs, the report does not.
+#[test]
+fn a_process_started_after_an_overrun_takes_the_count_over() {
+    use sn46_signer::health::Reporter;
+    use sn46_updater::report::Report as Read;
+    let dir = std::env::temp_dir().join(format!("sn46-overrun-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let read = || Read::parse(&std::fs::read_to_string(dir.join("report")).unwrap()).unwrap();
+    let mut first = Reporter::open(Some(&dir), Role::Primary, 1).unwrap();
+    assert_eq!(read().overruns, 0);
+    first.begin(2).unwrap();
+    first.overrun(3).unwrap();
+    assert_eq!(read().overruns, 1);
+    drop(first);
+    let mut second = Reporter::open(Some(&dir), Role::Primary, 4).unwrap();
+    assert_eq!((read().overruns, read().last), (1, None), "the count, and nothing else");
+    second.begin(5).unwrap();
+    second.overrun(6).unwrap();
+    drop(second);
+    drop(Reporter::open(Some(&dir), Role::Primary, 7).unwrap());
+    assert_eq!(read().overruns, 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Another revision's line, another role's, or no report at all: nothing is taken over.
+    let left = |rev: [u8; 20], role| {
+        let mut r = Report::new(rev, role, 1);
+        r.overrun(2);
+        r.text()
+    };
+    let after = |line: &str| Report::new(REV, Role::Primary, 9).after(line).text();
+    assert!(after(&left(REV, Role::Primary)).contains(" none 0 0 1 2 "), "failing since 2 too");
+    for other in [left([1; 20], Role::Primary), left(REV, Role::Watchdog), "v3 junk".into()] {
+        assert!(after(&other).contains(" none 0 0 0 - "), "{other}");
+    }
+}

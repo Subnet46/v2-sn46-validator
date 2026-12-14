@@ -3885,6 +3885,7 @@ dependencies = [
  "sn46-log",
  "sn46-payout",
  "sn46-types",
+ "sn46-updater",
  "subxt-signer",
  "thiserror 2.0.21",
  "tokio",
@@ -3904,6 +3905,19 @@ dependencies = [
  "simdutf8",
  "thiserror 2.0.21",
  "xxhash-rust",
+]
+
+[[package]]
+name = "sn46-updater"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "serde",
+ "sn46-hop",
+ "sn46-log",
+ "sn46-types",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
