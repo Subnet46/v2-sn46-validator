@@ -171,12 +171,15 @@ pub fn work(owed: u64) -> Work {
 }
 
 /// A validator's view of the ledger that fails on demand: every call while `down`, the write of
-/// payout lines while `no_payouts`.
+/// payout lines while `no_payouts`, the mark that a journalled commit landed while `no_landing`,
+/// the read of the commit journal while `no_journal`.
 #[derive(Debug, Clone)]
 pub struct Faulty<S> {
     inner: S,
     down: Arc<AtomicBool>,
     no_payouts: Arc<AtomicBool>,
+    no_landing: Arc<AtomicBool>,
+    no_journal: Arc<AtomicBool>,
     /// Our row on chain at each read of the latest summary refused while `down`.
     chain: FakeClient,
     rows_at_refusals: Rows,
@@ -244,9 +247,15 @@ impl<S: EpochSource> EpochSource for Faulty<S> {
         self.up()?.record_commit(commit).await
     }
     async fn commit_landed(&self, key: i64, block: u64) -> Result<Option<Commit>, EpochError> {
+        if self.no_landing.load(Ordering::Acquire) {
+            return Err(EpochError::Ledger("the test ledger takes no landed mark".into()));
+        }
         self.up()?.commit_landed(key, block).await
     }
     async fn commit_at(&self, key: i64) -> Result<Option<Commit>, EpochError> {
+        if self.no_journal.load(Ordering::Acquire) {
+            return Err(EpochError::Ledger("the test ledger's commit journal is away".into()));
+        }
         self.up()?.commit_at(key).await
     }
 }
@@ -290,6 +299,8 @@ pub struct World<L: Ledger> {
     pub ledger: L,
     down: Arc<AtomicBool>,
     no_payouts: Arc<AtomicBool>,
+    no_landing: Arc<AtomicBool>,
+    no_journal: Arc<AtomicBool>,
     rows_at_refusals: Rows,
 }
 
@@ -340,8 +351,15 @@ impl World<Pg> {
 impl<L: Ledger> World<L> {
     pub fn new(fake: FakeChain, ledger: L) -> Self {
         let off = || Arc::new(AtomicBool::new(false));
-        let rows_at_refusals = Rows::default();
-        Self { fake, ledger, down: off(), no_payouts: off(), rows_at_refusals }
+        Self {
+            fake,
+            ledger,
+            down: off(),
+            no_payouts: off(),
+            no_landing: off(),
+            no_journal: off(),
+            rows_at_refusals: Rows::default(),
+        }
     }
 
     /// Our validator's chain client.
@@ -359,11 +377,23 @@ impl<L: Ledger> World<L> {
         self.no_payouts.store(refuse, Ordering::Release);
     }
 
+    /// The ledger takes no mark that a journalled commit landed, or takes it again.
+    pub fn refuse_landed_marks(&self, refuse: bool) {
+        self.no_landing.store(refuse, Ordering::Release);
+    }
+
+    /// The commit journal cannot be read, or can again.
+    pub fn hide_journal(&self, hide: bool) {
+        self.no_journal.store(hide, Ordering::Release);
+    }
+
     pub fn source(&self) -> Source<L> {
         Faulty {
             inner: self.ledger.source(),
             down: self.down.clone(),
             no_payouts: self.no_payouts.clone(),
+            no_landing: self.no_landing.clone(),
+            no_journal: self.no_journal.clone(),
             chain: self.ours(),
             rows_at_refusals: self.rows_at_refusals.clone(),
         }

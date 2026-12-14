@@ -35,8 +35,8 @@ enum Sent {
     Row,
     /// Mode B: the write landed and the chain stores something else. The burn row is owed.
     Mismatch,
-    /// Mode A: the commit.
-    Commit(Committed),
+    /// Mode A: the commit, and whether the journal holds it as landed.
+    Commit(Committed, bool),
 }
 
 const fn too_fast(e: &SignerError) -> bool {
@@ -48,6 +48,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// else the plan, committed. Into `report`: the burn's step (after an earlier try this tick),
     /// the deferred audit's and the send's.
     pub(super) async fn within_epoch(&mut self, commit_reveal: bool, report: &mut TickReport) {
+        self.journal_owed().await;
         let burn = self.write_owed_burn(commit_reveal).await;
         let clear = burn.outcome.clear();
         report.safety_burn = std::mem::take(&mut report.safety_burn).then(burn);
@@ -84,8 +85,11 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
                 self.state.mark_sent(planned, None);
                 Outcome::Done
             }
-            Ok(Sent::Commit(commit)) => {
+            Ok(Sent::Commit(commit, journalled)) => {
                 self.state.mark_sent(planned, Some(commit));
+                if journalled {
+                    self.state.journalled();
+                }
                 Outcome::Done
             }
             Ok(Sent::Mismatch) => {
@@ -215,7 +219,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     }
 
     /// The burn row as the chain's mode and metagraph take it now, or nothing.
-    async fn burn_row(&self) -> Result<WeightRow, SignerError> {
+    pub(super) async fn burn_row(&self) -> Result<WeightRow, SignerError> {
         let netuid = self.signer.config.netuid;
         let mode = self.signer.chain.subnet(netuid).await?.mode;
         let graph = self.graph().await?;
@@ -225,9 +229,10 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     async fn send(&mut self, planned: &Planned, commit_reveal: bool) -> Result<Sent, SignerError> {
         let plan = self.plan_now(planned).await?;
         if commit_reveal {
-            return Ok(Sent::Commit(
-                commit_plan(&self.signer.chain, self.signer.config.netuid, &plan).await?,
-            ));
+            let committed =
+                commit_plan(&self.signer.chain, self.signer.config.netuid, &plan).await?;
+            let journalled = self.journal(planned.closed.stored.key, &committed).await;
+            return Ok(Sent::Commit(committed, journalled));
         }
         let netuid = self.signer.config.netuid;
         let us = self.our_uid().await?;

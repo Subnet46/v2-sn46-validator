@@ -217,3 +217,20 @@ async fn only_an_uncommitted_sent_row_is_planned_again_and_its_audit_may_wait() 
     assert_eq!(state.replan(Audit::Passed), Err(Illegal::NothingToReplan));
     assert!(state.sent().is_some());
 }
+
+#[tokio::test]
+async fn a_journalled_commit_goes_only_on_the_uncommitted_row_taken_up_at_a_start() {
+    let refused = Err(Illegal::NoRowForCommit);
+    let mut state = State::new();
+    assert_eq!(state.adopt_commit(commit()), refused, "no row is held");
+    state.adopt(closed(1, true).await).unwrap();
+    assert_eq!(state.adopt_commit(commit()), Ok(()));
+    assert_eq!(state.sent().and_then(|sent| sent.commit.clone()), Some(commit()));
+    assert_eq!(state.adopt_commit(commit()), refused, "the row has its commit");
+    // With its commit the row is not planned again, and once recovered no commit is taken up.
+    assert_eq!(state.replan(Audit::Passed).unwrap_err(), Illegal::NothingToReplan);
+    let mut state = State::new();
+    state.adopt(closed(1, true).await).unwrap();
+    state.recovered(true);
+    assert_eq!(state.adopt_commit(commit()), refused, "the recovery is done");
+}

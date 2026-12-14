@@ -28,7 +28,7 @@
 //! What is refused ([`Illegal`]): a boundary before the recovery is done or behind the cursor; a
 //! plan or a sent row that would replace one whose summary has lines (its claims would never be
 //! settled) or that is not of a later epoch; taking up a stored summary while a row is held; a
-//! commit on a row taken up at a start.
+//! journalled commit given to anything but the uncommitted row taken up at a start.
 
 use sn46_chain::Committed;
 use sn46_types::ids::Block;
@@ -75,6 +75,9 @@ pub struct Sent {
     pub closed: Closed,
     /// Mode A: the commit (its block, its reveal round and boundary, the row it must store).
     pub commit: Option<Committed>,
+    /// Mode A: the journal holds the commit as landed, so a start before its reveal keeps it.
+    /// Not yet: a start would burn over it, and the journal is written again every tick.
+    pub journalled: bool,
 }
 
 /// How an owed burn is written under the chain's commit-reveal setting now.
@@ -113,6 +116,8 @@ pub enum Illegal {
     NotIdle,
     #[error("no uncommitted sent row to plan again")]
     NothingToReplan,
+    #[error("a journalled commit with no uncommitted row taken up at a start")]
+    NoRowForCommit,
 }
 
 /// The cycle's state between ticks.
@@ -165,6 +170,22 @@ impl State {
         self.close
     }
 
+    /// Mode A: the commit of the sent row, while the journal does not hold it as landed. A
+    /// start now would find no record of it and commit the burn row over it.
+    pub const fn unjournalled(&self) -> Option<&Sent> {
+        match &self.sent {
+            Some(sent) if sent.commit.is_some() && !sent.journalled => Some(sent),
+            _ => None,
+        }
+    }
+
+    /// The journal took the sent row's commit as landed.
+    pub const fn journalled(&mut self) {
+        if let Some(sent) = self.sent.as_mut() {
+            sent.journalled = true;
+        }
+    }
+
     pub const fn planned(&self) -> Option<&Planned> {
         self.planned.as_ref()
     }
@@ -198,12 +219,27 @@ impl State {
         self.burn_owed = false;
     }
 
+    /// Mode A, in the recovery: the row taken up at the start is on chain as `commit`, which
+    /// the predecessor journalled as landed. Refused once the recovery is done and for a row
+    /// that has a commit.
+    pub fn adopt_commit(&mut self, commit: Committed) -> Result<(), Illegal> {
+        let uncommitted = self.sent.as_mut().filter(|sent| sent.commit.is_none());
+        match uncommitted {
+            Some(sent) if self.recovery == Recovery::Owed => {
+                sent.commit = Some(commit);
+                sent.journalled = true;
+                Ok(())
+            }
+            _ => Err(Illegal::NoRowForCommit),
+        }
+    }
+
     /// The latest stored summary, unsettled, waits for its settlement as sent without a commit.
     pub fn adopt(&mut self, closed: Closed) -> Result<(), Illegal> {
         if !self.idle() {
             return Err(Illegal::NotIdle);
         }
-        self.sent = Some(Sent { closed, commit: None });
+        self.sent = Some(Sent { closed, commit: None, journalled: false });
         Ok(())
     }
 
@@ -305,7 +341,7 @@ impl State {
         if self.sent.is_none()
             && let Some(planned) = self.planned.take()
         {
-            self.sent = Some(Sent { closed: planned.closed, commit: None });
+            self.sent = Some(Sent { closed: planned.closed, commit: None, journalled: false });
         }
     }
 
@@ -324,11 +360,11 @@ impl State {
         self.planned = Some(planned);
     }
 
-    /// The plan taken out was sent, in mode A with `commit`.
+    /// The plan taken out was sent, in mode A with `commit`, not yet known to be journalled.
     pub fn mark_sent(&mut self, planned: Planned, commit: Option<Committed>) {
         debug_assert!(self.planned.is_none(), "the plan sent is the one taken");
         debug_assert!(self.sent.as_ref().is_none_or(|s| !has_lines(&s.closed)));
-        self.sent = Some(Sent { closed: planned.closed, commit });
+        self.sent = Some(Sent { closed: planned.closed, commit, journalled: false });
     }
 
     /// The sent row's payout lines are stored.
