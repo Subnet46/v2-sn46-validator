@@ -28,8 +28,8 @@ use sn46_epoch::source::{
 };
 use sn46_log::Level;
 use sn46_log::sink::Logger;
-use sn46_signer::audit::Auditor;
-use sn46_signer::primary::{Faults, Primary};
+use sn46_signer::cycle::audit::Auditor;
+use sn46_signer::cycle::{Faults, Primary};
 use sn46_signer::{Signer, SignerError};
 use sn46_types::epoch::{ConsensusMode, EpochSummary};
 use sn46_types::ids::{EpochId, Hotkey, Model, Provider, RateVersion, Uid};

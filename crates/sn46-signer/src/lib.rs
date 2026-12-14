@@ -1,13 +1,15 @@
 //! The validator's signer (PRD P6, ADR 0009). Work collected in epoch N (by ledger watermark) is
 //! paid by the row submitted during N+1 (C4):
 //!
-//! - [`close`]: at the end of N, record the watermark, gather the facts, build, sign and store the
-//!   summary;
-//! - [`audit`]: run the independent auditor as its own process and read its signed verdict;
+//! - [`cycle`]: the loop that does all of it at each boundary, and the state it holds between ticks
+//!   ([`cycle::state`]);
+//! - [`cycle::close`]: at the end of N, the facts up to the epoch's recorded watermark, the summary
+//!   built, signed and stored;
+//! - [`cycle::audit`]: run the independent auditor as its own process and read its signed verdict;
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
-//! - [`settle`]: after the row paid, the credits settled against the claim epoch, rest carried;
-//! - [`primary`]: the loop that does all of it at each boundary;
+//! - [`cycle::settle`]: after the row paid, the credits settled against the claim epoch, rest
+//!   carried;
 //! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet).
 //!
 //! - [`watchdog`]: the burn-only dead-man submitter, holding our hotkey; it never builds a row.
@@ -16,11 +18,8 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in release builds");
 
-pub mod audit;
-pub mod close;
+pub mod cycle;
 pub mod gate;
-pub mod primary;
-pub mod settle;
 pub mod start;
 pub mod submit;
 pub mod watchdog;
@@ -59,6 +58,8 @@ pub enum SignerError {
     Settle(#[from] sn46_payout::summary::SettleError),
     #[error("price: {0}")]
     Price(#[from] sn46_audit::price::PriceError),
+    #[error("the cycle refused a move: {0}")]
+    Cycle(#[from] cycle::state::Illegal),
 }
 
 impl SignerError {

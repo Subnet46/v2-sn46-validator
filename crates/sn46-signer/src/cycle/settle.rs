@@ -3,15 +3,19 @@
 //! which also holds stake dividends; issue 14), settled against the claim epoch's summary (C4), the
 //! rest carried, written to `validator.epoch_payouts`.
 
-use sn46_chain::ChainClient;
+use sn46_chain::{ChainClient, ClientError};
 use sn46_epoch::source::{Earlier, EpochSource, PayoutRow};
-use sn46_epoch::view::credits_at;
+use sn46_epoch::view::{credits_at, paying_boundary};
+use sn46_log::events::EpochEvent;
 use sn46_payout::summary::{SettleError, Settlement, settle_epoch};
 use sn46_types::epoch::{AlphaRao, Credited};
-use sn46_types::ids::{Block, Hotkey};
+use sn46_types::ids::{Block, EpochId, Hotkey};
 use sn46_types::units::Owed;
 
-use crate::close::Closed;
+use super::audit::Auditor;
+use super::close::Closed;
+use super::{Primary, now};
+use crate::submit::confirm_plan;
 use crate::{Signer, SignerError};
 
 /// What each of the summary's hotkeys was credited at the epoch block `paid_at`.
@@ -64,4 +68,52 @@ pub async fn settle_closed<C: ChainClient, S: EpochSource>(
     signer.source.store_payouts(closed.stored.key, &closed.stored.hash, &rows).await?;
     settlement.debug_check(&closed.summary);
     Ok(settlement)
+}
+
+impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
+    /// Settles the row waiting for payment once the boundary that paid it has run. The row is
+    /// kept until its payout lines are stored, so an error is retried at the next tick.
+    pub(super) async fn settle_due(&mut self) -> Result<(), SignerError> {
+        let Some(sent) = self.state.sent() else { return Ok(()) };
+        let netuid = self.signer.config.netuid;
+        let claim_end = sent.closed.summary.claim_epoch.end();
+        let validator = self.signer.config.validator;
+        let paying = paying_boundary(&self.signer.chain, netuid, claim_end, &validator).await?;
+        let Some(paid_at) = paying else { return Ok(()) };
+        let epoch = sent.closed.summary.claim_epoch;
+        if let Some(commit) = &sent.commit
+            && let Err(e) = confirm_plan(&self.signer.chain, netuid, &validator, commit).await
+        {
+            if e == ClientError::RevealPending {
+                return Ok(());
+            }
+            let detail = sn46_log::Detail::from_untrusted(&e.to_string());
+            self.log.log(now(), &EpochEvent::NotLanded { epoch, detail });
+        }
+        let previous = self.previous.as_ref();
+        let settlement = settle_closed(&self.signer, &sent.closed, paid_at, previous).await?;
+        self.log_settlement(epoch, &settlement);
+        self.previous = Some(settlement);
+        self.state.settled();
+        Ok(())
+    }
+
+    fn log_settlement(&self, epoch: EpochId, settlement: &Settlement) {
+        for line in &settlement.lines {
+            if let Some(off) = line.written_off {
+                self.log.log(
+                    now(),
+                    &EpochEvent::DustWrittenOff {
+                        epoch,
+                        hotkey: line.hotkey,
+                        amount: off.amount,
+                        why: off.why.as_str(),
+                    },
+                );
+            }
+        }
+        if let Some(permille) = settlement.excess_alarm() {
+            self.log.log(now(), &EpochEvent::ExcessCredit { epoch, permille });
+        }
+    }
 }

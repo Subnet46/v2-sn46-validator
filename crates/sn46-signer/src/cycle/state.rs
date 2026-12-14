@@ -1,0 +1,339 @@
+//! What the cycle holds between ticks, as parts that each have their own type, and the only ways
+//! one moves into another. Nothing here reads the ledger or the chain.
+//!
+//! The parts and what each may be:
+//!
+//! | part | values |
+//! |---|---|
+//! | boundary cursor | none seen yet; the last epoch boundary acted on |
+//! | recovery | owed (after a start); done |
+//! | pending close | none; owed for the epoch that ended at the cursor, untried or tried |
+//! | planned row | none; a stored close whose audit passed, did not pass, or is deferred |
+//! | sent row | none; a stored close taken as sent, with its mode A commit or without one |
+//! | burn | not owed; owed, written the way the chain takes it when it is written |
+//!
+//! They are not one enum, because these combinations are all legal and all occur:
+//!
+//! - **recovery owed** with no cursor and no pending close. A sent row may already be held (the
+//!   unsettled summary was taken up and a later step of the recovery failed) and the burn may be
+//!   owed (a failed recovery owes it at once);
+//! - **recovery done**, any cursor from then on, with a pending close or none;
+//! - **a planned row beside a sent row of an earlier epoch**: a plan whose sends kept failing past
+//!   its boundary stays planned while the row before it still waits for its payment, and becomes
+//!   the sent row once that one is settled;
+//! - **a planned row and a pending close**: a close that failed after an older plan was kept;
+//! - **burn owed beside any of them**: beside a sent row when its read-back did not match, beside a
+//!   plan when the burn goes first, beside neither after a failed close.
+//!
+//! What is refused ([`Illegal`]): a boundary before the recovery is done or behind the cursor; a
+//! plan or a sent row that would replace one whose summary has lines (its claims would never be
+//! settled) or that is not of a later epoch; taking up a stored summary while a row is held; a
+//! commit on a row taken up at a start.
+
+use sn46_chain::Committed;
+use sn46_types::ids::Block;
+
+use super::close::Closed;
+
+/// Whether the cycle has looked at what its predecessor left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    Owed,
+    Done,
+}
+
+/// The close owed for the epoch `(from, to]`, retried within the epoch after `to` until its
+/// summary is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingClose {
+    pub from: Block,
+    pub to: Block,
+    /// It failed once already: the burn it owes has been asked for.
+    pub tried: bool,
+}
+
+/// What the auditor said of a planned close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audit {
+    /// A signed `ok` is stored: the row may go out.
+    Passed,
+    /// No signed `ok`: the plan is sent as the burn row and settled.
+    NotPassed,
+    /// Planned again at a start with no verdict stored: audited once the owed burn is written.
+    Deferred,
+}
+
+/// A stored close waiting to be sent.
+#[derive(Debug)]
+pub struct Planned {
+    pub closed: Closed,
+    pub audit: Audit,
+}
+
+/// A stored close taken as sent, waiting for the boundary that pays it.
+#[derive(Debug)]
+pub struct Sent {
+    pub closed: Closed,
+    /// Mode A: the commit (its block, its reveal round and boundary, the row it must store).
+    pub commit: Option<Committed>,
+}
+
+/// How an owed burn is written under the chain's commit-reveal setting now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BurnWay {
+    /// Mode B: set and read back.
+    Set,
+    /// Mode A: committed for the next boundary.
+    Commit,
+}
+
+/// What a boundary read meant to the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// The first one after a start: nothing ended while we watched.
+    First,
+    /// The one already acted on.
+    Same,
+    /// A new one: the epoch `(from, to]` ended and its close is owed.
+    Crossed { from: Block, to: Block },
+}
+
+/// A move the state refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Illegal {
+    #[error("a boundary before the recovery is done")]
+    NotRecovered,
+    #[error("a boundary behind the one already acted on")]
+    BoundaryBehind,
+    #[error("a row with unsettled claims is held where the new one would go")]
+    WouldDropClaims,
+    #[error("a row not of a later epoch than the one held")]
+    NotLater,
+    #[error("a stored summary taken up while a row is held")]
+    NotIdle,
+    #[error("no uncommitted sent row to plan again")]
+    NothingToReplan,
+}
+
+/// The cycle's state between ticks.
+#[derive(Debug)]
+pub struct State {
+    boundary: Option<Block>,
+    recovery: Recovery,
+    close: Option<PendingClose>,
+    planned: Option<Planned>,
+    sent: Option<Sent>,
+    burn_owed: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn has_lines(closed: &Closed) -> bool {
+    !closed.summary.miners.is_empty()
+}
+
+fn end(closed: &Closed) -> Block {
+    closed.summary.claim_epoch.end()
+}
+
+impl State {
+    /// After a start: recovery owed, nothing held.
+    pub const fn new() -> Self {
+        Self {
+            boundary: None,
+            recovery: Recovery::Owed,
+            close: None,
+            planned: None,
+            sent: None,
+            burn_owed: false,
+        }
+    }
+
+    pub const fn boundary(&self) -> Option<Block> {
+        self.boundary
+    }
+
+    pub const fn recovery(&self) -> Recovery {
+        self.recovery
+    }
+
+    pub const fn pending_close(&self) -> Option<PendingClose> {
+        self.close
+    }
+
+    pub const fn planned(&self) -> Option<&Planned> {
+        self.planned.as_ref()
+    }
+
+    pub const fn sent(&self) -> Option<&Sent> {
+        self.sent.as_ref()
+    }
+
+    /// The burn owed, as the chain takes it under `commit_reveal` now: commit-reveal switched off
+    /// while a burn was owed is set instead (a commit would be refused forever), and the reverse.
+    pub const fn burn_owed(&self, commit_reveal: bool) -> Option<BurnWay> {
+        match (self.burn_owed, commit_reveal) {
+            (false, _) => None,
+            (true, false) => Some(BurnWay::Set),
+            (true, true) => Some(BurnWay::Commit),
+        }
+    }
+
+    /// Neither a planned nor a sent row is held.
+    pub const fn idle(&self) -> bool {
+        self.planned.is_none() && self.sent.is_none()
+    }
+
+    /// The burn row must go before anything else is sent.
+    pub const fn owe_burn(&mut self) {
+        self.burn_owed = true;
+    }
+
+    /// The owed burn is on chain (or committed).
+    pub const fn burn_written(&mut self) {
+        self.burn_owed = false;
+    }
+
+    /// The latest stored summary, unsettled, waits for its settlement as sent without a commit.
+    pub fn adopt(&mut self, closed: Closed) -> Result<(), Illegal> {
+        if !self.idle() {
+            return Err(Illegal::NotIdle);
+        }
+        self.sent = Some(Sent { closed, commit: None });
+        Ok(())
+    }
+
+    /// Mode B, at a start: the row taken up as sent is not on chain, so it is planned again.
+    pub fn replan(&mut self, audit: Audit) -> Result<(), Illegal> {
+        if self.planned.is_some() || self.sent.as_ref().is_none_or(|s| s.commit.is_some()) {
+            return Err(Illegal::NothingToReplan);
+        }
+        let closed = self.sent.take().ok_or(Illegal::NothingToReplan)?.closed;
+        self.planned = Some(Planned { closed, audit });
+        Ok(())
+    }
+
+    /// The recovery found what the predecessor left; `burn` is whether the burn row is owed now
+    /// (not when the predecessor's row still stands as sent).
+    pub const fn recovered(&mut self, burn: bool) {
+        self.recovery = Recovery::Done;
+        self.burn_owed = burn;
+    }
+
+    /// What `boundary`, the chain's last epoch block, is to the cursor. Crossing does not move
+    /// the cursor yet ([`Self::cross`]): the row waiting for its payment is settled in between.
+    pub fn see(&self, boundary: Block) -> Result<Seen, Illegal> {
+        if self.recovery == Recovery::Owed {
+            return Err(Illegal::NotRecovered);
+        }
+        match self.boundary {
+            None => Ok(Seen::First),
+            Some(seen) if boundary == seen => Ok(Seen::Same),
+            Some(seen) if boundary > seen => Ok(Seen::Crossed { from: seen, to: boundary }),
+            Some(_) => Err(Illegal::BoundaryBehind),
+        }
+    }
+
+    /// Moves the cursor to `boundary`. On a crossing a plan never sent is parked and the close of
+    /// the epoch that ended becomes owed, in place of any older one (the next close claims that
+    /// one's work from the watermark).
+    pub fn cross(&mut self, boundary: Block) -> Result<(), Illegal> {
+        let seen = self.see(boundary)?;
+        self.boundary = Some(boundary);
+        if let Seen::Crossed { from, to } = seen {
+            self.park();
+            self.close = Some(PendingClose { from, to, tried: false });
+        }
+        Ok(())
+    }
+
+    /// The pending close stored its summary and its plan is held.
+    pub const fn close_done(&mut self) {
+        self.close = None;
+    }
+
+    /// The pending close failed. It stays owed unless a plan is held or its summary was taken up
+    /// as sent. Whether this was its first failure, which owes the burn row (fail closed).
+    pub fn close_failed(&mut self) -> bool {
+        let Some(pending) = self.close else { return false };
+        let stored = self.sent.as_ref().is_some_and(|s| end(&s.closed) == pending.to);
+        self.close = if self.planned.is_some() || stored {
+            None
+        } else {
+            Some(PendingClose { tried: true, ..pending })
+        };
+        if !pending.tried {
+            self.burn_owed = true;
+        }
+        !pending.tried
+    }
+
+    fn later_than_held(&self, closed: &Closed) -> bool {
+        let after = |held: &Closed| end(closed) > end(held);
+        self.sent.as_ref().is_none_or(|s| after(&s.closed))
+            && self.planned.as_ref().is_none_or(|p| after(&p.closed))
+    }
+
+    /// A stored close is planned. It may replace a plan with no lines (nothing of it is ever
+    /// settled), never one with lines, and is later than every row held.
+    pub fn plan(&mut self, planned: Planned) -> Result<(), Illegal> {
+        if self.planned.as_ref().is_some_and(|p| has_lines(&p.closed)) {
+            return Err(Illegal::WouldDropClaims);
+        }
+        if !self.later_than_held(&planned.closed) {
+            return Err(Illegal::NotLater);
+        }
+        self.planned = Some(planned);
+        Ok(())
+    }
+
+    /// The deferred audit of the plan ran.
+    pub fn audited(&mut self, passed: bool) {
+        if let Some(planned) = self.planned.as_mut() {
+            debug_assert_eq!(planned.audit, Audit::Deferred, "only a deferred audit is run later");
+            planned.audit = if passed { Audit::Passed } else { Audit::NotPassed };
+        }
+    }
+
+    /// A plan never sent is kept for its settlement as sent without a commit, once no earlier
+    /// sent row waits; until then it stays planned.
+    pub fn park(&mut self) {
+        if self.sent.is_none()
+            && let Some(planned) = self.planned.take()
+        {
+            self.sent = Some(Sent { closed: planned.closed, commit: None });
+        }
+    }
+
+    /// The plan, taken out to be sent: given back with [`Self::keep_plan`] or [`Self::mark_sent`].
+    /// Refused while a sent row with lines waits for its payment: sending would drop it.
+    pub fn take_plan(&mut self) -> Result<Option<Planned>, Illegal> {
+        if self.planned.is_some() && self.sent.as_ref().is_some_and(|s| has_lines(&s.closed)) {
+            return Err(Illegal::WouldDropClaims);
+        }
+        Ok(self.planned.take())
+    }
+
+    /// The plan taken out was not sent.
+    pub fn keep_plan(&mut self, planned: Planned) {
+        debug_assert!(self.planned.is_none(), "the plan given back is the one taken");
+        self.planned = Some(planned);
+    }
+
+    /// The plan taken out was sent, in mode A with `commit`.
+    pub fn mark_sent(&mut self, planned: Planned, commit: Option<Committed>) {
+        debug_assert!(self.planned.is_none(), "the plan sent is the one taken");
+        debug_assert!(self.sent.as_ref().is_none_or(|s| !has_lines(&s.closed)));
+        self.sent = Some(Sent { closed: planned.closed, commit });
+    }
+
+    /// The sent row's payout lines are stored.
+    pub fn settled(&mut self) {
+        debug_assert!(self.sent.is_some(), "a settlement is of the sent row");
+        self.sent = None;
+    }
+}

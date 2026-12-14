@@ -23,8 +23,8 @@ use sn46_epoch::source::{EpochSource, StoredSummary};
 use sn46_epoch::store::PgSource;
 use sn46_log::Level;
 use sn46_log::sink::Logger;
-use sn46_signer::audit::Auditor;
-use sn46_signer::primary::{Faults, Primary};
+use sn46_signer::cycle::audit::Auditor;
+use sn46_signer::cycle::{Faults, Primary};
 use sn46_signer::{Signer, SignerError};
 use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Netuid, Network, Payee, Provider, RateVersion,

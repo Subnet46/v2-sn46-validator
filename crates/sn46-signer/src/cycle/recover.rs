@@ -1,0 +1,100 @@
+//! After a start: what the predecessor left, read from the ledger and the chain. Nothing is kept
+//! in a file: the summary, stored and signed before any send, fixes the row, and the chain says
+//! whether it was sent.
+
+use sn46_chain::ChainClient;
+use sn46_epoch::key_of;
+use sn46_epoch::source::EpochSource;
+use sn46_epoch::view::PoolPrice;
+use sn46_payout::submit::read_back;
+use sn46_types::epoch::EpochSummary;
+
+use super::Primary;
+use super::audit::{Auditor, audited_ok};
+use super::close::close_epoch;
+use super::state::Audit;
+use crate::SignerError;
+
+impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
+    /// After a start: the latest summary, if stored but not settled, waits for its settlement.
+    /// The burn row goes first unless, in mode B, that summary's row still stands as sent.
+    pub(super) async fn recover(&mut self, commit_reveal: bool) -> Result<(), SignerError> {
+        self.adopt_unsettled().await?;
+        let stands = !commit_reveal && self.sent_row_stands().await?;
+        if !commit_reveal && !stands {
+            self.replan_unsent().await?;
+        }
+        self.state.recovered(commit_reveal || !stands);
+        Ok(())
+    }
+
+    /// Mode B, at a start: a summary closed at the boundary just passed whose row is not on chain
+    /// was closed but never sent (the predecessor stopped in between: mainnet, 5 Dec). It is
+    /// planned again, so its row goes in its own epoch after the burn; taken as sent, its epoch
+    /// would go unpaid. Its audit is run again when no verdict is stored.
+    async fn replan_unsent(&mut self) -> Result<(), SignerError> {
+        let netuid = self.signer.config.netuid;
+        let Some(sent) = self.state.sent() else { return Ok(()) };
+        let claim = sent.closed.summary.claim_epoch;
+        if sent.commit.is_some()
+            || self.signer.chain.subnet(netuid).await?.last_epoch_block != claim.end()
+        {
+            return Ok(());
+        }
+        let key = key_of(&claim)?;
+        let hash = sent.closed.stored.hash;
+        let store = &self.signer.source;
+        // Only the stored verdict here: an audit (minutes) waits until the owed burn is written.
+        let ok = audited_ok(store, &self.signer.auditor, key, &hash).await.unwrap_or(false);
+        self.state.replan(if ok { Audit::Passed } else { Audit::Deferred })?;
+        Ok(())
+    }
+
+    /// Mode B, at a start: whether the row of the summary waiting for its payment is on chain as
+    /// we set it in the epoch that pays it. The record of the send is durable without a file: the
+    /// summary, stored and signed before any send, fixes the row (rebuilt, its hash checked), and
+    /// the chain's `LastUpdate` for our UID is the block it landed at. Kept only when that block
+    /// is after the claim epoch's boundary, no boundary has run since (it has not paid yet), and
+    /// `Weights` equal the row; a row left from an earlier epoch or a burn, or a boundary passed
+    /// while we were down, owes the burn row as before.
+    async fn sent_row_stands(&self) -> Result<bool, SignerError> {
+        let Some(sent) = self.state.sent() else { return Ok(false) };
+        let netuid = self.signer.config.netuid;
+        let claim_end = sent.closed.summary.claim_epoch.end();
+        if self.signer.chain.subnet(netuid).await?.last_epoch_block != claim_end {
+            return Ok(false);
+        }
+        let us = self.our_uid().await?;
+        let last = self.signer.chain.last_update(netuid, us).await?;
+        if last <= claim_end {
+            return Ok(false);
+        }
+        // The row our last write stored, read at its block: two head reads may come from two
+        // nodes behind the entrypoint's load balancer, one a block behind (mainnet 5 Dec).
+        let stored = self.signer.chain.weights_at(netuid, us, last).await?;
+        Ok(read_back(&sent.closed.row, &stored).is_ok())
+    }
+
+    /// The latest stored summary, when nonempty, unsettled and held neither as sent nor as
+    /// planned, waits for its settlement as sent without a commit: at a start, and after a close
+    /// that stored its summary but failed after (else every later close waits for it forever).
+    pub(super) async fn adopt_unsettled(&mut self) -> Result<(), SignerError> {
+        if !self.state.idle() {
+            return Ok(());
+        }
+        let store = &self.signer.source;
+        if let Some(latest) = store.latest_summary().await? {
+            let summary = EpochSummary::parse(&latest.bytes)
+                .map_err(|_| SignerError::Ledger("a stored summary does not parse".into()))?;
+            if !summary.miners.is_empty() && store.payout_rows(latest.key).await?.is_empty() {
+                let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
+                let closed = close_epoch(&self.signer, summary.claim_epoch, price).await?;
+                if closed.stored.hash != latest.hash {
+                    return Err(SignerError::OtherSummaryStored);
+                }
+                self.state.adopt(closed)?;
+            }
+        }
+        Ok(())
+    }
+}

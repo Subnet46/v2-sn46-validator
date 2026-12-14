@@ -11,8 +11,8 @@ mod world;
 use sn46_chain::ChainClient;
 use sn46_epoch::source::EpochSource;
 use sn46_signer::SignerError;
-use sn46_signer::audit::Auditor;
-use sn46_signer::primary::Faults;
+use sn46_signer::cycle::Faults;
+use sn46_signer::cycle::audit::Auditor;
 use sn46_types::epoch::ConsensusMode;
 use sn46_types::ids::{Hotkey, Uid};
 use world::common::{self, MINER, NETUID, VALIDATOR, config};
@@ -49,13 +49,112 @@ in_memory!(
     mode_b_a_read_back_from_a_node_one_write_behind_is_not_a_mismatch,
 );
 
-#[test]
-fn an_owed_burn_is_written_the_way_the_chain_takes_it_now() {
-    use sn46_signer::primary::burn_owed;
-    assert_eq!(burn_owed(false, true, false), (true, false), "commit owed, commit-reveal now off");
-    assert_eq!(burn_owed(true, false, true), (false, true), "set owed, commit-reveal now on");
-    assert_eq!(burn_owed(false, false, true), (false, false));
-    assert_eq!(burn_owed(true, true, false), (true, false));
+/// How the chain is run for [`every_state_after_a_restart_recovers`].
+#[derive(Debug, Clone, Copy)]
+struct Restart {
+    mode_a: bool,
+    /// The predecessor dies after this many ticks.
+    after: usize,
+    /// The successor's first write (the burn it owes) lands but answers as if the node were gone.
+    uncertain_write: bool,
+}
+
+/// Three ticks an epoch: at the boundary, and twice past the weights rate limit.
+const TICKS_PER_EPOCH: usize = 3;
+/// The epochs with a predecessor that may die in them: work is settled in the first two.
+const EPOCHS_WATCHED: usize = 4;
+
+const fn mode_of(case: Restart) -> ConsensusMode {
+    if case.mode_a { ConsensusMode::Yuma } else { ConsensusMode::Null }
+}
+
+/// What the miner is owed for each of its two answers: enough to weigh in a row at any tempo.
+const WORK: u64 = 1_000_000;
+
+/// One step of the run: the chain moves, the boundary job runs, the primary ticks.
+async fn step(w: &World<world::Mem>, p: &mut world::TestPrimary<world::Mem>, n: usize) -> bool {
+    if n % TICKS_PER_EPOCH == 0 {
+        if n / TICKS_PER_EPOCH < 2 {
+            w.ledger.settle(&[(n as u128 + 1, WORK)]).await;
+        }
+        w.fake.advance(w.fake.blocks_to_epoch());
+    } else {
+        w.fake.advance(6);
+    }
+    w.tick(p).await.is_ok()
+}
+
+/// A predecessor killed after `after` ticks and a successor that knows only what the ledger and
+/// the chain hold: whatever was pending (a close, an audit, a send, a commit waiting for its
+/// reveal, a settlement), every stored summary is settled, the work is paid or carried in full,
+/// and the cycle comes to rest.
+async fn restart_recovers(case: Restart) {
+    let ctx = format!("{case:?}");
+    let w = World::mem_on(common::chain(mode_of(case), case.mode_a));
+    if case.mode_a {
+        // An epoch long enough for drand's margins (tempo 360 at 0.31 s, as on the local chain).
+        w.fake.set_tempo(360);
+    }
+    let mut first = w.primary(Faults::default());
+    let mut n = 0;
+    while n < case.after {
+        step(&w, &mut first, n).await;
+        n += 1;
+    }
+    drop(first);
+    if case.uncertain_write {
+        w.fake.lose_write_outcomes(1);
+    }
+    let mut second = w.primary(Faults::default());
+    let total = (EPOCHS_WATCHED + 4) * TICKS_PER_EPOCH;
+    let mut at_rest = false;
+    while n < total {
+        // Mode A waits within an epoch (a reveal, the settlement before a close): the epoch's
+        // last tick is the one that must have nothing left to complain of.
+        at_rest = step(&w, &mut second, n).await;
+        n += 1;
+    }
+    assert!(at_rest, "{ctx}: the cycle still fails four epochs after the last restart");
+    let state = second.state();
+    assert!(state.pending_close().is_none(), "{ctx}: a close is still owed");
+    assert!(state.burn_owed(case.mode_a).is_none(), "{ctx}: a burn is still owed");
+    // Every summary but the latest is settled, and its lines account for its claims in full.
+    let source = w.ledger.source();
+    let latest = source.latest_summary().await.unwrap().expect("epochs were closed");
+    let (mut at, mut paid, mut credited, mut settled) = (latest.previous, 0u64, 0u64, 0u32);
+    while let Some(previous) = at {
+        let stored = source.summary_at(previous.key).await.unwrap().unwrap();
+        let summary = sn46_types::epoch::EpochSummary::parse(&stored.bytes).unwrap();
+        let rows = source.payout_rows(previous.key).await.unwrap();
+        assert_eq!(rows.len(), summary.miners.len(), "{ctx}: epoch {} unsettled", previous.key);
+        for (_, row) in &rows {
+            let unpaid = row.claim.units().get().saturating_sub(row.credited.get());
+            let kept = row.carried.units().get() + row.dust_written_off.units().get();
+            assert_eq!(kept, unpaid, "{ctx}: epoch {}: {row:?}", previous.key);
+            credited += row.credited.get();
+            // Paid or written off here, and for the latest settled epoch what it carries on.
+            paid += row.claim.units().get() - unpaid + row.dust_written_off.units().get();
+            if settled == 0 {
+                paid += row.carried.units().get();
+            }
+        }
+        settled += 1;
+        at = stored.previous;
+    }
+    assert!(settled as usize >= EPOCHS_WATCHED, "{ctx}: only {settled} epochs settled");
+    assert_eq!(paid, 2 * WORK, "{ctx}: the miner's units, paid, written off or carried");
+    assert!(credited > 0, "{ctx}: a real row went out and paid after the restart");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_state_after_a_restart_recovers() {
+    for mode_a in [false, true] {
+        for after in 0..=EPOCHS_WATCHED * TICKS_PER_EPOCH {
+            for uncertain_write in [false, true] {
+                restart_recovers(Restart { mode_a, after, uncertain_write }).await;
+            }
+        }
+    }
 }
 
 /// Three of the cases again on Postgres, through the source control's endpoint serves: a whole
