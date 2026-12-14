@@ -24,7 +24,9 @@ sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca
 sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "8181eb04a36153c302c4a20fd8b47a7da58cde58" }
 sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "bc002a756d46f11fef88d85754bb01576a360c99" }
-sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750", features = ["postgres"] }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750" }
+# The ledger as control's endpoint serves it (ADR 0026): no database login in the validator.
+sn46-endpoint = { path = "../sn46-endpoint" }
 # The chain client signs nothing for the auditor, but is built with a keypair.
 subxt-signer = { version = "0.51", features = ["sr25519"] }
 # The runtime the chain and ledger clients run on; `time` for the TAO price ask's deadline.
@@ -46,7 +48,9 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
 [dev-dependencies]
-# A fresh, migrated ledger database per test (the ledger's own migration), filled through its API.
+# A fresh, migrated ledger database per test (the ledger's own migration), filled through its
+# API: the tests read it through the source control serves the endpoint from. The binary holds
+# no database client.
 sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "aa978b9d035841879c86d23f72dba23b0b2d04ce" }
 # The epoch crate's Postgres side (`store`, `boundary`), for those tests only.
 sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750", features = ["postgres"] }

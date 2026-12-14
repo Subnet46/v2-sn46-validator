@@ -64,8 +64,10 @@ pub enum SignerError {
     Summary(#[from] sn46_payout::summary::SummaryError),
     #[error("the auditor did not run: {0}")]
     Auditor(String),
-    #[error("the auditor gave the summary no signed ok")]
-    AuditRefused,
+    /// With why: the reason of the verdict the auditor stored (bounded), or what else kept an ok
+    /// from standing.
+    #[error("no signed ok from the auditor: {0}")]
+    AuditRefused(String),
     #[error("a summary for this epoch is already stored with another hash")]
     OtherSummaryStored,
     #[error("settle: {0}")]

@@ -187,7 +187,7 @@ impl Failure {
             SignerError::Summary(_) => Why::Summary,
             SignerError::Settle(_) => Why::Settlement,
             SignerError::Auditor(_) => Why::Auditor,
-            SignerError::AuditRefused => Why::AuditRefused,
+            SignerError::AuditRefused(_) => Why::AuditRefused,
             SignerError::NoWatermark => Why::LedgerData,
             SignerError::Price(_) => Why::Price,
             SignerError::Cycle(_) => Why::Cycle,

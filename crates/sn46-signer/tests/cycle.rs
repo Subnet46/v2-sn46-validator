@@ -234,12 +234,15 @@ mod cases {
         // The close is stored and the audit is the one operation that failed, by name.
         let report = w.report(&mut p).await;
         assert_eq!(report.close.outcome, Outcome::Done);
-        assert_eq!(report.audit.outcome, Outcome::failed(SignerError::AuditRefused));
+        assert_eq!(
+            report.audit.outcome,
+            Outcome::failed(SignerError::AuditRefused("forced".into()))
+        );
         assert_eq!(report.failures().count(), 1, "{report:?}");
         fake.advance(6);
         w.tick(&mut p).await.unwrap();
         fake.advance(fake.blocks_to_epoch());
-        assert_eq!(w.tick(&mut p).await, Err(SignerError::AuditRefused));
+        assert!(matches!(w.tick(&mut p).await, Err(SignerError::AuditRefused(_))));
         let carried = p.last_settlement().unwrap().lines.first().unwrap().carried;
         assert_eq!(carried.applied.units().get(), 0, "nothing paid while the audit fails");
         assert!(carried.balance_after.units().get() >= 1_000, "the claim is carried: {carried:?}");

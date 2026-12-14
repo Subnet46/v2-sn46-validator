@@ -1,7 +1,9 @@
 //! `sn46-audit <deployment file> <epoch key> [--force-fail]`: audits one epoch's summary and
 //! writes the signed verdict. Exit 0 when a verdict was written (ok or fail), 1 when none could
 //! be, 2 on bad arguments. The signer runs it after storing a summary; an operator runs it only
-//! for `--help` and `--version`.
+//! for `--help` and `--version`. It reads the ledger and writes its verdict through control's
+//! endpoint (ADR 0026), its requests signed with its own key, which the signer bound to the
+//! hotkey beside its own: it may write verdicts and nothing else.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -9,10 +11,10 @@ use std::process::ExitCode;
 use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, TaoQuotes};
 use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict, standing};
 use sn46_chain::live::LiveChain;
+use sn46_endpoint::keys::load_key;
+use sn46_endpoint::{HttpSource, KeyRole};
 use sn46_epoch::deploy::{Deployment, hex32};
 use sn46_epoch::source::EpochSource as _;
-use sn46_epoch::store::Store;
-use sn46_hop::crypto::SigningKey;
 use sn46_log::Level;
 use sn46_log::events::AuditEvent;
 use sn46_log::sink::Logger;
@@ -86,12 +88,19 @@ async fn run(file: &str, key: i64, force_fail: bool, log: &Logger) -> Result<(),
     let deploy = Deployment::parse(&text).map_err(|e| e.to_string())?;
     let config = deploy.epoch_config().map_err(|e| e.to_string())?;
     let signer = hex32(&deploy.signer_public_key).map_err(|e| e.to_string())?;
-    let seed_text =
-        std::fs::read_to_string(&deploy.key_file).map_err(|e| format!("key file: {e}"))?;
-    let auditor = SigningKey::from_seed(&hex32(&seed_text).map_err(|e| e.to_string())?)
-        .map_err(|_| "the auditor key does not load".to_owned())?;
-    let store = Store::connect(&deploy.ledger_url, 2).map_err(|e| e.to_string())?;
-    let store = store.source(config.validator);
+    // The seed twice: it signs the verdict, and the requests to the ledger endpoint.
+    let auditor = load_key(&deploy.key_file).map_err(|e| e.to_string())?;
+    let named = hex32(&deploy.auditor_public_key).map_err(|e| e.to_string())?;
+    if auditor.public_key() != named || named == signer {
+        return Err(format!(
+            "key_file {} is not the auditor's key (auditor_public_key), or is the signer's",
+            deploy.key_file
+        ));
+    }
+    let request_key = load_key(&deploy.key_file).map_err(|e| e.to_string())?;
+    let store =
+        HttpSource::new(&deploy.ledger_url, config.validator, KeyRole::Auditor, request_key)
+            .map_err(|e| format!("ledger_url: {e}"))?;
     let pair = read_only_keypair().ok_or("keypair")?;
     let chain = connect_chain(&deploy, pair, log).await?;
     let stored = store.summary_at(key).await.map_err(|e| e.to_string())?;

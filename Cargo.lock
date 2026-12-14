@@ -3737,6 +3737,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sn46-chain",
+ "sn46-endpoint",
  "sn46-epoch",
  "sn46-hop",
  "sn46-ledger",

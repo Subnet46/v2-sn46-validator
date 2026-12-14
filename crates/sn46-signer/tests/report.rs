@@ -342,7 +342,16 @@ async fn settling_an_audited_hash_needs_no_quote() {
 
 #[tokio::test]
 async fn a_first_audit_without_a_quote_fails() {
-    let w = World::mem();
+    first_audit_without_a_quote(&World::mem()).await;
+}
+
+/// The same with the signer and the auditor on control's endpoint, each with its own key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_audit_without_a_quote_fails_through_the_endpoint() {
+    first_audit_without_a_quote(&World::http().await).await;
+}
+
+async fn first_audit_without_a_quote<L: Ledger>(w: &World<L>) {
     // The auditor got no TAO price: it cannot check the summary's, so it signs no ok.
     let auditor = InProcess { tao_usd_cents: None, ..w.auditor() };
     let mut p = w.primary_audited_by(auditor, Faults::default(), config());
@@ -351,13 +360,40 @@ async fn a_first_audit_without_a_quote_fails() {
     w.fake.advance(w.fake.blocks_to_epoch());
     let report = w.report(&mut p).await;
     assert_eq!(report.close.outcome, Outcome::Done);
-    assert_eq!(report.audit.outcome, Outcome::failed(SignerError::AuditRefused));
+    let why = "the auditor got no TAO/USD quote";
+    assert_eq!(report.audit.outcome, Outcome::failed(SignerError::AuditRefused(why.into())));
     let lines = lines(&report);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("audit_failed audit_refused"), "{lines:?}");
     w.fake.advance(6);
     w.tick(&mut p).await.unwrap();
     assert_eq!(w.our_row().await, burn_row(), "the burn row is what goes out");
+}
+
+/// Mode A: the signer's `AuditFailed` says why the auditor refused, in the verdict's own words
+/// (control's `audit_verdicts.reason`), not only that it did.
+#[tokio::test]
+async fn an_audit_failure_event_carries_the_verdicts_reason() {
+    let fake = common::chain(sn46_types::epoch::ConsensusMode::Yuma, true);
+    fake.set_tempo(360);
+    let w = World::mem_on(fake);
+    let auditor = InProcess { tao_usd_cents: None, ..w.auditor() };
+    let mut p = w.primary_audited_by(auditor, Faults::default(), config());
+    w.tick(&mut p).await.unwrap();
+    w.ledger.settle(&[(1, 1_000)]).await;
+    w.fake.advance(w.fake.blocks_to_epoch());
+    let report = w.report(&mut p).await;
+    let audit_failed: Vec<_> = report
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            EpochEvent::AuditFailed { why, detail, .. } => Some((why, detail)),
+            _ => None,
+        })
+        .collect();
+    let [(why, detail)] = audit_failed.as_slice() else { panic!("{report:?}") };
+    assert_eq!(*why, "audit_refused");
+    assert!(detail.as_str().ends_with("the auditor got no TAO/USD quote"), "{detail:?}");
 }
 
 #[tokio::test]
