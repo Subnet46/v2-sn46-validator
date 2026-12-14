@@ -3867,11 +3867,17 @@ dependencies = [
 name = "sn46-signer"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "diesel",
  "diesel-async",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
  "serde_json",
  "sn46-audit",
  "sn46-chain",
+ "sn46-endpoint",
  "sn46-epoch",
  "sn46-hop",
  "sn46-ledger",

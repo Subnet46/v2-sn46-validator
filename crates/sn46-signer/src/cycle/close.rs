@@ -71,6 +71,7 @@ pub async fn close_epoch<C: ChainClient, S: EpochSource>(
 fn waits_for(error: &SignerError) -> Option<Wait> {
     match error {
         SignerError::NoWatermark => Some(Wait::Watermark),
+        SignerError::Epoch(EpochError::Ledger(_)) => Some(Wait::LedgerEndpoint),
         SignerError::Price(_) => Some(Wait::Quote),
         SignerError::Epoch(EpochError::Unsettled) => Some(Wait::PreviousUnsettled),
         _ => None,

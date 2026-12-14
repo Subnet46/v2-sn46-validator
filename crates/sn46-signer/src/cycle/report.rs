@@ -60,6 +60,9 @@ impl Operation {
 pub enum Wait {
     /// The ledger has not recorded the epoch's watermark yet.
     Watermark,
+    /// The ledger endpoint is out of reach, or control cannot reach the ledger: the close is
+    /// made when it answers, over everything settled meanwhile.
+    LedgerEndpoint,
     /// No TAO price quote.
     Quote,
     /// The summary before this one is not settled: its carried balances are the close's start.
@@ -78,6 +81,7 @@ impl Wait {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Watermark => "watermark",
+            Self::LedgerEndpoint => "ledger_endpoint",
             Self::Quote => "quote",
             Self::PreviousUnsettled => "previous_unsettled",
             Self::Payment => "payment",

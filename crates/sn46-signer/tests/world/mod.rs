@@ -1,6 +1,8 @@
 //! The signer's world for a test: the fake chain and a ledger, in memory ([`Mem`]: an
-//! `sn46_epoch::mem::MemLedger`, no database) or in Postgres; control's boundary job, played
-//! before every tick; a ledger that can be made to fail; and the auditor in process.
+//! `sn46_epoch::mem::MemLedger`, no database), behind control's endpoint in process ([`Http`]:
+//! the signer and the auditor each with `HttpSource` and their own bound key) or in Postgres;
+//! control's boundary job, played before every tick; a ledger that can be made to fail; and the
+//! auditor in process.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -10,6 +12,8 @@
 
 #[path = "../../../sn46-audit/tests/common/mod.rs"]
 pub mod common;
+#[path = "../../../sn46-endpoint/tests/server/mod.rs"]
+pub mod server;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +23,7 @@ use sn46_audit::price::QuoteCache;
 use sn46_audit::{Expected, Outcome, Subject, audit_epoch, record_verdict};
 use sn46_chain::ChainClient;
 use sn46_chain::fake::{FakeChain, FakeClient};
+use sn46_endpoint::{HttpSource, KeyRole};
 use sn46_epoch::EpochError;
 use sn46_epoch::close::EpochConfig;
 use sn46_epoch::inputs::Work;
@@ -48,6 +53,10 @@ pub trait Ledger {
     async fn boundary(&self, key: i64);
     /// The ledger as our validator sees it.
     fn source(&self) -> Self::Source;
+    /// The ledger as our validator's auditor sees it.
+    fn auditor_source(&self) -> Self::Source {
+        self.source()
+    }
 }
 
 /// The ledger in memory.
@@ -69,6 +78,53 @@ impl Ledger for Mem {
 
     fn source(&self) -> MemSource {
         self.0.source(Hotkey::from_public_key(VALIDATOR))
+    }
+}
+
+/// The ledger in memory behind control's endpoint: read and written over HTTP, the signer with
+/// its bound key and the auditor with its own.
+pub struct Http {
+    mem: Mem,
+    pub control: server::Server,
+}
+
+impl Http {
+    /// The ledger itself, read past the endpoint (as control's own tools would).
+    pub fn direct(&self) -> MemSource {
+        self.mem.source()
+    }
+
+    fn as_role(&self, role: KeyRole) -> HttpSource {
+        let key = if role == KeyRole::Signer { signer_key() } else { auditor_key() };
+        let validator = Hotkey::from_public_key(VALIDATOR);
+        HttpSource::new(&self.control.url(), validator, role, key).unwrap().with_limits(
+            sn46_endpoint::Limits {
+                small: std::time::Duration::from_secs(2),
+                large: std::time::Duration::from_secs(2),
+                attempts: 2,
+                pause: std::time::Duration::from_millis(5),
+            },
+        )
+    }
+}
+
+impl Ledger for Http {
+    type Source = HttpSource;
+
+    async fn settle(&self, requests: &[(u128, u64)]) {
+        self.mem.settle(requests).await;
+    }
+
+    async fn boundary(&self, key: i64) {
+        self.control.boundary(key);
+    }
+
+    fn source(&self) -> HttpSource {
+        self.as_role(KeyRole::Signer)
+    }
+
+    fn auditor_source(&self) -> HttpSource {
+        self.as_role(KeyRole::Auditor)
     }
 }
 
@@ -250,6 +306,23 @@ impl World<Mem> {
     }
 }
 
+impl World<Http> {
+    /// The fake chain of the tests under null consensus and an empty ledger behind control's
+    /// endpoint, our validator's two keys bound.
+    pub async fn http() -> Self {
+        Self::http_on(common::chain(ConsensusMode::Null, false)).await
+    }
+
+    pub async fn http_on(fake: FakeChain) -> Self {
+        let ledger = MemLedger::default();
+        let control = server::Server::start(ledger.clone()).await;
+        control.load_card(1, common::RATES.as_bytes());
+        let validator = Hotkey::from_public_key(VALIDATOR);
+        control.bound(validator, signer_key().public_key(), auditor_key().public_key());
+        Self::new(fake, Http { mem: Mem(ledger), control })
+    }
+}
+
 impl World<Pg> {
     /// The same on a fresh database; `None` (the test prints SKIPPED) without a test Postgres.
     pub async fn pg(test: &str) -> Option<Self> {
@@ -315,7 +388,7 @@ impl<L: Ledger> World<L> {
     /// The auditor in process, reading the ledger itself (never through the signer's faults).
     pub fn auditor(&self) -> InProcess<L::Source> {
         InProcess {
-            source: self.ledger.source(),
+            source: self.ledger.auditor_source(),
             chain: self.ours(),
             config: common::config(),
             tao_usd_cents: Some(common::TAO_CENTS),

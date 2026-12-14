@@ -3,8 +3,10 @@
 //! payout, settled against what the chain credited; a forced audit failure sends burn and the
 //! miner's claim is carried; a corrupted read-back restores burn.
 //!
-//! Every case runs on the ledger in memory, with no database. Three run again on Postgres
-//! (`postgres::*`), as contract tests of the real source.
+//! Every case runs on the ledger in memory, with no database, and again through control's
+//! endpoint in process (`endpoint::*`: the signer and the auditor on `HttpSource`, each with its
+//! own bound key), the path the binaries take. Three run again on Postgres (`postgres::*`), as
+//! contract tests of the source control serves the endpoint from; no binary holds it.
 
 mod world;
 
@@ -21,12 +23,22 @@ use world::{InProcess, Ledger, World, burn_row};
 
 /// Each case as a test on the ledger in memory.
 macro_rules! in_memory {
-    ($($case:ident),* $(,)?) => {$(
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $case() {
-            cases::$case(&World::mem()).await;
+    ($($case:ident),* $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $case() {
+                cases::$case(&World::mem()).await;
+            }
+        )*
+        mod endpoint {
+            $(
+                #[tokio::test(flavor = "multi_thread")]
+                async fn $case() {
+                    super::cases::$case(&super::World::http().await).await;
+                }
+            )*
         }
-    )*};
+    };
 }
 
 in_memory!(
