@@ -24,7 +24,9 @@ async fn closed(epochs: u32, lines: bool) -> Closed {
     }
     w.boundary().await;
     let closed =
-        close_epoch(&w.signer(config()), last_epoch(&w.fake).await, common::PRICE).await.unwrap();
+        close_epoch(&w.signer(config()), last_epoch(&w.fake).await, async || Ok(common::PRICE))
+            .await
+            .unwrap();
     assert_eq!(closed.summary.miners.is_empty(), !lines);
     closed
 }

@@ -5,7 +5,6 @@
 use sn46_chain::ChainClient;
 use sn46_epoch::key_of;
 use sn46_epoch::source::EpochSource;
-use sn46_epoch::view::PoolPrice;
 use sn46_payout::submit::read_back;
 use sn46_types::epoch::EpochSummary;
 
@@ -102,8 +101,9 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             let summary = EpochSummary::parse(&latest.bytes)
                 .map_err(|_| SignerError::StoredSummaryUnreadable)?;
             if !summary.miners.is_empty() && store.payout_rows(latest.key).await?.is_empty() {
-                let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
-                let closed = close_epoch(&self.signer, summary.claim_epoch, price).await?;
+                // Rebuilt at the stored summary's own price: no quote is asked for.
+                let unasked = async || Err(SignerError::StoredSummaryUnreadable);
+                let closed = close_epoch(&self.signer, summary.claim_epoch, unasked).await?;
                 if closed.stored.hash != latest.hash {
                     return Err(SignerError::OtherSummaryStored);
                 }

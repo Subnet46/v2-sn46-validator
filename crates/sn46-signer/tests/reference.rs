@@ -30,7 +30,7 @@ async fn reference_closes(w: &World<Mem>, idle: u32) -> StoredSummary {
         hotkey: REFERENCE,
     };
     let claim = last_epoch(&w.fake).await;
-    let closed = close_epoch(&signer, claim, common::PRICE).await.unwrap();
+    let closed = close_epoch(&signer, claim, async || Ok(common::PRICE)).await.unwrap();
     let rows: Vec<PayoutRow> = closed
         .summary
         .miners

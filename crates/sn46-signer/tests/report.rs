@@ -305,6 +305,29 @@ async fn quote_outage_at_a_boundary_waits_and_burns() {
 }
 
 #[tokio::test]
+async fn a_rebuilt_close_needs_no_fresh_quote() {
+    let w = World::mem();
+    let mut first = w.primary(Faults::default());
+    w.tick(&mut first).await.unwrap();
+    w.ledger.settle(&[(1, 1_000)]).await;
+    w.fake.advance(w.fake.blocks_to_epoch());
+    // Closed and audited; the predecessor stops before the row is sent.
+    let report = w.report(&mut first).await;
+    assert_eq!((&report.close.outcome, &report.audit.outcome), (&Outcome::Done, &Outcome::Done));
+    assert_eq!(report.send.outcome, Outcome::Waiting(Wait::RateLimit));
+    drop(first);
+    // Its successor has no quote at all: the stored close is rebuilt at its own price, planned
+    // again and sent in its epoch.
+    let mut second = w.primary(Faults::default());
+    second.price = no_quote();
+    w.fake.advance(6);
+    let report = w.report(&mut second).await;
+    assert_eq!(report.failures().count(), 0, "{report:?}");
+    assert_eq!((&report.recovery.outcome, &report.send.outcome), (&Outcome::Done, &Outcome::Done));
+    assert!(w.pays_the_miner().await);
+}
+
+#[tokio::test]
 async fn settling_an_audited_hash_needs_no_quote() {
     let w = World::mem();
     let (mut p, key) = sent_and_unpaid(&w).await;

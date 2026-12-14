@@ -31,21 +31,24 @@ pub struct Closed {
     pub standings: Vec<Standing>,
 }
 
-/// Closes `claim`, its pool valued at `price`, over the work up to the watermark recorded for it
-/// (none yet: the close waits). Run again for the same epoch (a restart), it rebuilds the same
-/// summary from the recorded watermark and the stored summary's own price, and refuses if another
-/// one is stored.
+/// Closes `claim` over the work up to the watermark recorded for it (none yet: the close waits),
+/// its pool valued at the price `fresh` gives. Run again for the same epoch (a restart, a retry),
+/// it rebuilds the same summary from the recorded watermark and the stored summary's own price,
+/// asks for no fresh one, and refuses if another summary is stored.
 pub async fn close_epoch<C: ChainClient, S: EpochSource>(
     signer: &Signer<C, S>,
     claim: EpochId,
-    price: PoolPrice,
+    fresh: impl AsyncFnOnce() -> Result<PoolPrice, SignerError>,
 ) -> Result<Closed, SignerError> {
     let Signer { source, chain, config, key, .. } = signer;
     let epoch_key = key_of(&claim)?;
     let Some(watermark) = source.watermark_at(epoch_key).await? else {
         return Err(SignerError::NoWatermark);
     };
-    let price = stored_price(source, epoch_key).await?.unwrap_or(price);
+    let price = match stored_price(source, epoch_key).await? {
+        Some(stored) => stored,
+        None => fresh().await?,
+    };
     let facts = gather(source, chain, config, Closing { claim, watermark, price }).await?;
     let built = build_summary(&facts.context(), facts.miners.clone())?;
     let stored = StoredSummary {
@@ -136,8 +139,10 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// Closes `claim`, has it audited and plans it. The audit's outcome once the close is stored;
     /// an error when it is not.
     async fn close_and_plan(&mut self, claim: EpochId) -> Result<Outcome, SignerError> {
-        let cents = self.price.current(std::time::Instant::now()).await?;
-        let closed = close_epoch(&self.signer, claim, PoolPrice::TaoUsdCents(cents)).await?;
+        let quotes = &mut self.price;
+        let quote =
+            async || Ok(PoolPrice::TaoUsdCents(quotes.current(std::time::Instant::now()).await?));
+        let closed = close_epoch(&self.signer, claim, quote).await?;
         let total = closed
             .summary
             .miners
