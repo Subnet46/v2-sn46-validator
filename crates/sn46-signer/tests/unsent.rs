@@ -7,6 +7,7 @@ mod world;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sn46_chain::fake::FakeChain;
+use sn46_log::events::EpochEvent;
 use sn46_signer::SignerError;
 use sn46_signer::cycle::Faults;
 use sn46_signer::cycle::audit::Auditor;
@@ -68,6 +69,9 @@ async fn a_close_landing_after_its_send_window_is_reported_and_logged() {
     assert_eq!(tick.failures().count(), 0, "decided, not a failed operation");
     let held = p.state().sent().expect("kept for its settlement");
     assert!(held.commit.is_none(), "nothing was committed for it");
+    let log = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+    let line = log.lines().find(|l| l.contains("event=SendFailed")).expect("logged");
+    assert!(line.contains("why=too_late") && line.contains("send window"), "{line}");
     let mut r = Report::new(REV, Role::Primary, 0);
     r.tick_end(1, &tick, true);
     assert_eq!(tail(&r), format!("wait 1 ok 1 1 0 - {} ok ok unsent", epoch.end().get()));
@@ -98,6 +102,9 @@ async fn a_row_not_replanned_after_a_restart_is_logged() {
     assert_eq!(tick.send.outcome, Outcome::Unsent(Unsent::NotReplanned), "{tick:?}");
     assert_eq!(tick.send.epoch, Some(epoch));
     assert!(second.state().planned().is_none(), "mode A plans nothing again");
+    let log = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+    let line = log.lines().find(|l| l.contains("event=SendFailed")).expect("logged");
+    assert!(line.contains("why=not_replanned"), "{line}");
     let mut r = Report::new(REV, Role::Primary, 0);
     r.tick_end(1, &tick, false);
     assert!(tail(&r).ends_with(&format!(" {} - - unsent", epoch.end().get())), "{}", tail(&r));
@@ -133,6 +140,9 @@ async fn a_late_close_stopped_before_its_too_late_is_logged_at_the_start() {
     assert_eq!(tick.recovery.outcome, Outcome::Done, "{tick:?}");
     assert_eq!(tick.send.outcome, Outcome::Unsent(Unsent::TooLate), "{tick:?}");
     assert_eq!(tick.send.epoch, Some(epoch));
+    let log = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+    let line = log.lines().find(|l| l.contains("event=SendFailed")).expect("logged");
+    assert!(line.contains("why=too_late"), "{line}");
     let mut r = Report::new(REV, Role::Primary, 0);
     r.tick_end(1, &tick, false);
     assert!(tail(&r).ends_with(&format!(" {} - - unsent", epoch.end().get())), "{}", tail(&r));
@@ -159,6 +169,12 @@ async fn late_close_stopped(w: &World<Mem>) -> sn46_types::ids::EpochId {
     w.latest_epoch().await
 }
 
+/// The `SendFailed` lines logged so far.
+fn send_failed(w: &World<Mem>) -> Vec<String> {
+    let log = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+    log.lines().filter(|l| l.contains("event=SendFailed")).map(str::to_owned).collect()
+}
+
 /// Codex pass 5: the start after a late close comes past its send window with the ledger out of
 /// reach: the recovery fails and the safety burn is committed. Our last write is now that burn,
 /// whose reveal is a whole epoch away; the row's own window revealed nothing, so the next tick's
@@ -179,6 +195,7 @@ async fn a_safety_burn_after_a_late_close_does_not_hide_its_too_late() {
     assert_eq!(tick.recovery.outcome, Outcome::Done, "{tick:?}");
     assert_eq!(tick.send.outcome, Outcome::Unsent(Unsent::TooLate), "{tick:?}");
     assert_eq!(tick.send.epoch, Some(epoch));
+    assert_eq!(send_failed(&w).len(), 1, "{:?}", send_failed(&w));
 }
 
 /// Codex pass 5: the reveal lag of the DO localnet (1 block): the burn before the row revealed
@@ -196,6 +213,7 @@ async fn a_start_inside_the_reveal_window_says_too_late_once_the_window_ends() {
     let tick = w.report(&mut second).await;
     assert_eq!(tick.recovery.outcome, Outcome::Done, "{tick:?}");
     assert!(!matches!(tick.send.outcome, Outcome::Unsent(_)), "not yet: {tick:?}");
+    assert!(send_failed(&w).is_empty());
     let mut decided = Vec::new();
     for _ in 0..12 {
         w.fake.advance(1);
@@ -205,4 +223,6 @@ async fn a_start_inside_the_reveal_window_says_too_late_once_the_window_ends() {
         }
     }
     assert_eq!(decided, [Some(epoch)]);
+    let lines = send_failed(&w);
+    assert!(lines.len() == 1 && lines[0].contains("why=too_late"), "{lines:?}");
 }

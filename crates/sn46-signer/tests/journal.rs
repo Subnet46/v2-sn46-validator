@@ -7,6 +7,7 @@ mod world;
 
 use sn46_chain::Committed;
 use sn46_epoch::source::EpochSource;
+use sn46_log::events::EpochEvent;
 use sn46_signer::cycle::Faults;
 use sn46_signer::cycle::recover::row_hash;
 use sn46_signer::cycle::report::Outcome;
@@ -173,6 +174,8 @@ async fn mode_a_a_commit_awaiting_its_reveal_at_a_start_is_not_called_unsent() {
     let report = w.report(&mut second).await;
     assert_eq!(report.recovery.outcome, Outcome::Done, "{report:?}");
     assert!(!matches!(report.send.outcome, Outcome::Unsent(_)), "{report:?}");
+    let log = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+    assert!(!log.contains("event=SendFailed"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

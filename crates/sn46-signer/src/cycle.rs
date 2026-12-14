@@ -64,6 +64,9 @@ pub struct Primary<C, S, A> {
     previous: Option<Settlement>,
     /// The metagraph read once per tick (a full read is ~30 s on the finney entrypoint).
     graph: std::sync::Mutex<Option<Metagraph>>,
+    /// The epoch whose row read back as another one, until the burn row owed for it is on
+    /// chain: only then is it said to be restored.
+    restoring: Option<EpochId>,
     /// A row a start found unsent whose reveal window had not ended (its commit, if any, may
     /// still reveal), with the row a reveal would store: decided at a later tick.
     undecided: Option<(Parked, Vec<(Uid, u16)>)>,
@@ -108,6 +111,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             shape: None,
             previous: None,
             graph: std::sync::Mutex::new(None),
+            restoring: None,
             undecided: None,
         }
     }

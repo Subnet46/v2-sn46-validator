@@ -302,6 +302,23 @@ pub struct World<L: Ledger> {
     no_landing: Arc<AtomicBool>,
     no_journal: Arc<AtomicBool>,
     rows_at_refusals: Rows,
+    /// What every primary of this world logs.
+    log: Arc<Logger>,
+    lines: Lines,
+}
+
+/// The log's lines as written.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl World<Mem> {
@@ -351,7 +368,11 @@ impl World<Pg> {
 impl<L: Ledger> World<L> {
     pub fn new(fake: FakeChain, ledger: L) -> Self {
         let off = || Arc::new(AtomicBool::new(false));
+        let lines = Lines::default();
+        let (log, _writer) = Logger::start(lines.clone(), Level::Info, 1_000).unwrap();
         Self {
+            log,
+            lines,
             fake,
             ledger,
             down: off(),
@@ -439,8 +460,22 @@ impl<L: Ledger> World<L> {
         faults: Faults,
         config: EpochConfig,
     ) -> TestPrimary<L, A> {
-        let (log, _writer) = Logger::start(std::io::sink(), Level::Info, 1_000).unwrap();
-        Primary::new(self.signer(config), auditor, faults, common::quote(), log)
+        Primary::new(self.signer(config), auditor, faults, common::quote(), self.log.clone())
+    }
+
+    /// Everything logged so far. The log is written by its own thread: `mark` (an event logged
+    /// nowhere else in the test, whose line holds `needle`) is logged and waited for, so every
+    /// line before it is in.
+    pub fn logged(&self, mark: &impl sn46_log::Event, needle: &str) -> String {
+        self.log.log(sn46_types::ids::UnixMillis::new(1), mark);
+        for _ in 0..2_000 {
+            let text = String::from_utf8(self.lines.0.lock().unwrap().clone()).unwrap();
+            if text.contains(needle) {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the mark was never written");
     }
 
     /// Control's boundary job: the watermark of the epoch that last ended, recorded once.

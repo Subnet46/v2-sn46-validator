@@ -142,6 +142,10 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         let outcome = match self.write_burn(way).await {
             Ok(None) => {
                 self.state.burn_written();
+                if let Some(epoch) = self.restoring.take() {
+                    let restored = EpochEvent::BurnRowRestored { epoch, why: "read_back" };
+                    self.log.log(now(), &restored);
+                }
                 Outcome::Done
             }
             Ok(Some(wait)) => Outcome::Waiting(wait),
@@ -293,7 +297,9 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             }
             ReadBack::Mismatch(_) => {
                 self.log.log(now(), &EpochEvent::ReadBackMismatch { epoch });
-                self.log.log(now(), &EpochEvent::BurnRowRestored { epoch, why: "read_back" });
+                // The burn row is owed, not back yet: it waits for the rate limit this write
+                // just took, and it is said to be restored when it is.
+                self.restoring = Some(epoch);
                 self.state.owe_burn();
                 Ok(Sent::Mismatch)
             }

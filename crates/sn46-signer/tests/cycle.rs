@@ -262,8 +262,16 @@ mod cases {
         let why = sent.send.outcome.failure().map(sn46_signer::cycle::report::Failure::why);
         assert_eq!(why, Some(sn46_signer::cycle::report::Why::ReadBack), "{sent:?}");
         assert!(p.state().sent().is_some() && p.state().planned().is_none());
+        // The burn row waits for the rate limit that write took: nothing is restored yet, and
+        // the log does not say it is.
+        use sn46_log::events::EpochEvent;
+        let so_far = w.logged(&EpochEvent::ChainChecks { mode: "mark" }, "chain checks mode");
+        assert!(so_far.contains("row read back differs"), "{so_far}");
+        assert!(!so_far.contains("burn row restored"), "{so_far}");
         w.fake.advance(6);
         w.tick(&mut p).await.unwrap();
+        let after = w.logged(&EpochEvent::ChainSettingChanged { what: "mark" }, "setting changed");
+        assert_eq!(after.matches("burn row restored").count(), 1, "{after}");
         let ours = w.ours();
         assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), burn_row());
     }
