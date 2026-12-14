@@ -7,9 +7,9 @@ use sn46_chain::{ChainClient, ClientError};
 use sn46_epoch::source::{Earlier, EpochSource, PayoutRow};
 use sn46_epoch::view::{credits_at, paying_boundary};
 use sn46_log::events::EpochEvent;
-use sn46_payout::summary::{Settlement, settle_epoch};
+use sn46_payout::summary::{SettledLine, Settlement, settle_epoch};
 use sn46_types::epoch::{AlphaRao, Credited};
-use sn46_types::ids::{Block, EpochId, Hotkey};
+use sn46_types::ids::{Block, EpochId, Hotkey, Uid};
 use sn46_types::units::Owed;
 
 use super::audit::Auditor;
@@ -32,6 +32,24 @@ pub async fn credits<C: ChainClient, S>(
     Ok(out)
 }
 
+/// The payout line stored for one settled line of the summary. Its claim is the signed line's
+/// (`settle_epoch` refuses a settlement whose claim is another), and what the credit did not
+/// pay of it is carried or written off, to the unit: the ledger stores no other line
+/// (`PayoutRow::accounts_for_its_claim`).
+pub fn payout_row(uid: Uid, settled: &SettledLine) -> PayoutRow {
+    let row = PayoutRow {
+        uid,
+        hotkey: settled.hotkey,
+        claim: settled.carried.claim,
+        credited: settled.credited,
+        carried: settled.carried_forward(),
+        dust_written_off: settled.written_off.map_or(Owed::ZERO, |off| off.amount),
+        idle_epochs: Some(settled.idle_epochs),
+    };
+    debug_assert!(row.accounts_for_its_claim(), "a line the ledger would refuse");
+    row
+}
+
 /// Settles `closed` against the credits of the epoch block `paid_at` and stores the payout
 /// lines. The idle counts of the dust rule (P2) come from the payout lines stored for the summary
 /// the close started from, which also gave it its balances: never from whatever this process
@@ -52,15 +70,7 @@ pub async fn settle_closed<C: ChainClient, S: EpochSource>(
         .miners
         .iter()
         .zip(&settlement.lines)
-        .map(|(line, settled)| PayoutRow {
-            uid: line.uid,
-            hotkey: line.hotkey,
-            claim: settled.carried.claim,
-            credited: settled.credited,
-            carried: settled.carried_forward(),
-            dust_written_off: settled.written_off.map_or(Owed::ZERO, |off| off.amount),
-            idle_epochs: Some(settled.idle_epochs),
-        })
+        .map(|(line, settled)| payout_row(line.uid, settled))
         .collect();
     signer.source.store_payouts(closed.stored.key, &closed.stored.hash, &rows).await?;
     settlement.debug_check(&closed.summary);
