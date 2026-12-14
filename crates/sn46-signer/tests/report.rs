@@ -10,6 +10,7 @@ use sn46_log::events::EpochEvent;
 use sn46_signer::SignerError;
 use sn46_signer::cycle::Faults;
 use sn46_signer::cycle::report::{Operation, Outages, Outcome, TickReport, Wait, Why};
+use sn46_signer::health::restart_welcome;
 use sn46_types::ids::Uid;
 use world::common::{self, config};
 use world::{InProcess, Ledger, Mem, TestPrimary, World, burn_row, first_failure, no_quote};
@@ -406,6 +407,10 @@ async fn upgrade_between_paying_block_and_head() {
     w.fake.upgrade(Runtime { spec_version: 498 }, Some("Weights"));
     let report = w.report(&mut p).await;
     assert_eq!(why(&report, Operation::Subnet), Some(Why::RuntimeChanged));
+    // This release can do nothing more on this chain: the updater may restart it at once, though
+    // a row is held and the tick failed, onto a release made for the runtime.
+    assert!(report.runtime_changed());
+    assert!(restart_welcome(report.runtime_changed(), p.state().restart_welcome(), None));
     assert_eq!(lines(&report), ["chain_setting_changed Weights"], "named, and no outage");
     let mut outages = Outages::new(5);
     outages.note(&report);
@@ -418,4 +423,23 @@ async fn upgrade_between_paying_block_and_head() {
     let report = w.report(&mut p).await;
     assert_eq!(report.settle.outcome, Outcome::Done, "{report:?}");
     assert!(w.settled(key).await);
+    assert!(!report.runtime_changed());
+}
+
+/// A restart is welcome when nothing is held and the boundary is not near, and at once when the
+/// runtime left the release behind; a node that only does not answer welcomes none.
+#[test]
+fn a_restart_is_welcome_away_from_a_boundary_or_when_the_runtime_left_the_release_behind() {
+    use sn46_signer::health::View;
+    let far = Some(View { head: 1_005, last_epoch: 1_000, tempo: 360 });
+    let near = Some(View { head: 1_359, last_epoch: 1_000, tempo: 360 });
+    assert!(restart_welcome(false, true, far));
+    assert!(!restart_welcome(false, true, near));
+    assert!(
+        !restart_welcome(false, false, far),
+        "a close owed, a row to send, a commit to journal"
+    );
+    assert!(!restart_welcome(false, true, None), "the head was not read");
+    assert!(restart_welcome(true, false, None));
+    assert!(restart_welcome(true, true, near));
 }

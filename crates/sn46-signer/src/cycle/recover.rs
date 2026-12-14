@@ -4,7 +4,7 @@
 //! each one is journalled in the ledger when it lands ([`row_hash`], `journal`), and a start
 //! before the reveal keeps the journalled commit instead of burning over it.
 
-use sn46_chain::{ChainClient, Committed, Landed, blocks_to_boundary};
+use sn46_chain::{ChainClient, ClientError, Committed, Landed, blocks_to_boundary, confirm_reveal};
 use sn46_epoch::key_of;
 use sn46_epoch::source::{Commit, EpochSource};
 use sn46_payout::submit::read_back;
@@ -14,8 +14,8 @@ use sn46_types::ids::{Block, Uid};
 use super::Primary;
 use super::audit::{Auditor, audited_ok};
 use super::close::close_epoch;
-use super::report::Step;
-use super::state::Audit;
+use super::report::{Step, Unsent};
+use super::state::{Audit, Parked};
 use crate::SignerError;
 
 /// What the commit journal names a row by: SHA-256 of each (UID, weight) as the chain stores
@@ -28,22 +28,139 @@ pub fn row_hash(row: &[(Uid, u16)]) -> [u8; 32] {
     sn46_hop::crypto::sha256(&bytes)
 }
 
+/// What the chain says of a row taken up as sent and not committed by this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// Not sent: no write after its claim epoch, or its window's reveal is not it.
+    No,
+    /// Its window's reveal blocks are still to come.
+    NotYet,
+    /// It went out, or may have: nothing is said.
+    Maybe,
+}
+
 impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// After a start: the latest summary, if stored but not settled, waits for its settlement.
     /// The burn row goes first unless that summary's row still stands as sent: in mode B on the
-    /// chain, in mode A as the commit the journal holds.
-    pub(super) async fn recover(&mut self, commit_reveal: bool) -> Result<(), SignerError> {
+    /// chain, in mode A as the commit the journal holds. The send step: a mode A row closed for
+    /// this epoch and not committed is never sent ([`Unsent::NotReplanned`]), nor is one whose
+    /// send window passed before it was sent (a late close, [`Unsent::TooLate`]): both are said
+    /// here, as the process before would have said them.
+    pub(super) async fn recover(&mut self, commit_reveal: bool) -> Result<Step, SignerError> {
         self.adopt_unsettled().await?;
         let stands = if commit_reveal {
             self.journalled_commit().await?
         } else {
             self.sent_row_stands().await?
         };
-        if !commit_reveal && !stands {
+        let mut send = Step::default();
+        if stands {
+        } else if !commit_reveal {
             self.replan_unsent().await?;
+        } else if let Some((parked, why)) = self.unreplanned().await? {
+            let outcome = self.unsent(parked, why);
+            send = Step { epoch: Some(parked.epoch), outcome };
         }
         self.state.recovered(!stands);
-        Ok(())
+        Ok(send)
+    }
+
+    /// Mode A, at a start: the row taken up as sent with no commit the journal holds as landed.
+    /// Closed at the boundary just passed, its send window is still open, but mode A plans
+    /// nothing again: it goes unsent (`.scratch/mode-a-cadence`). The chain past the boundary
+    /// after its epoch: its window passed (a late close, the predecessor stopped between its
+    /// audit and its `too_late`), unless it was sent all the same (a landed commit in the
+    /// journal, or the row on chain as our last write).
+    async fn unreplanned(&mut self) -> Result<Option<(Parked, Unsent)>, SignerError> {
+        let Some(sent) = self.state.sent().filter(|sent| sent.commit.is_none()) else {
+            return Ok(None);
+        };
+        let epoch = sent.closed.summary.claim_epoch;
+        let netuid = self.signer.config.netuid;
+        let now_epoch = self.signer.chain.subnet(netuid).await?.last_epoch_block;
+        let (key, hash) = (key_of(&epoch)?, sent.closed.stored.hash);
+        let (why, went) = if now_epoch == epoch.end() {
+            (Unsent::NotReplanned, Went::No)
+        } else if now_epoch > epoch.end() {
+            (Unsent::TooLate, self.sent_anyway(key).await?)
+        } else {
+            return Ok(None);
+        };
+        if went == Went::Maybe {
+            return Ok(None);
+        }
+        let row = sent.closed.row.stored();
+        let store = &self.signer.source;
+        let ok = audited_ok(store, &self.signer.auditor, key, &hash).await.unwrap_or(false);
+        let audit = if ok { Audit::Passed } else { Audit::NotPassed };
+        let parked = Parked { epoch, audit };
+        if went == Went::NotYet {
+            // Its reveal window is still open: decided by a later tick (Codex pass 5).
+            self.undecided = Some((parked, row));
+            return Ok(None);
+        }
+        Ok(Some((parked, why)))
+    }
+
+    /// The row a start found unsent while its reveal window was open, once the window says: not
+    /// revealed is `too_late`, said as the start would have; revealed, or a chain that cannot
+    /// say, is nothing to say. Checked every tick before the settlement until then.
+    pub(super) async fn decide_unsent(&mut self) -> Option<Step> {
+        let (parked, row) = self.undecided.clone()?;
+        match self.revealed(parked.epoch.end(), row).await {
+            Went::NotYet => None,
+            Went::Maybe => {
+                self.undecided = None;
+                None
+            }
+            Went::No => {
+                self.undecided = None;
+                let outcome = self.unsent(parked, Unsent::TooLate);
+                Some(Step { epoch: Some(parked.epoch), outcome })
+            }
+        }
+    }
+
+    /// Whether the row taken up may have gone out after all: the journal holds a landed commit
+    /// for epoch `key`, or our last write on chain, made after its claim epoch ended, is the row,
+    /// or the boundary that ends its send window revealed it or may still (Codex pass 4: a commit
+    /// with its landed mark lost, and a start at the boundary before the reveal lands). A chain
+    /// that cannot say (an old block pruned) is taken as yes: nothing is said that may be untrue.
+    async fn sent_anyway(&self, key: i64) -> Result<Went, SignerError> {
+        let Some(sent) = self.state.sent() else { return Ok(Went::No) };
+        let landed = self.signer.source.commit_at(key).await;
+        if landed.is_ok_and(|entry| entry.is_some_and(|e| e.commit_block.is_some())) {
+            return Ok(Went::Maybe);
+        }
+        let (chain, netuid) = (&self.signer.chain, self.signer.config.netuid);
+        let us = self.our_uid().await?;
+        let claim_end = sent.closed.summary.claim_epoch.end();
+        let Ok(last) = chain.last_update(netuid, us).await else { return Ok(Went::Maybe) };
+        if last <= claim_end {
+            return Ok(Went::No);
+        }
+        let Ok(stored) = chain.weights_at(netuid, us, last).await else { return Ok(Went::Maybe) };
+        if read_back(&sent.closed.row, &stored).is_ok() {
+            return Ok(Went::Maybe);
+        }
+        Ok(self.revealed(claim_end, sent.closed.row.stored()).await)
+    }
+
+    /// Whether the first boundary after `claim_end`, the one a commit made in the row's send
+    /// window reveals at, revealed `row` for us: read in that boundary's own reveal blocks, never
+    /// from our last write, which a later write (a safety burn) may have replaced (Codex pass 5),
+    /// and a block of which may hold a commit and the reveal of an earlier one. Anything the
+    /// chain cannot say is a maybe.
+    async fn revealed(&self, claim_end: Block, row: Vec<(Uid, u16)>) -> Went {
+        let (chain, netuid) = (&self.signer.chain, self.signer.config.netuid);
+        let who = &self.signer.config.validator;
+        let boundary = Block::new(claim_end.get().saturating_add(1));
+        let commit = Committed { landed: Landed { block: claim_end }, round: 0, boundary, row };
+        match confirm_reveal(chain, netuid, who, &commit).await {
+            Err(ClientError::NotRevealed) => Went::No,
+            Err(ClientError::RevealPending | ClientError::BoundaryNotReached) => Went::NotYet,
+            Ok(_) | Err(_) => Went::Maybe,
+        }
     }
 
     /// Journals the mode A commit of epoch `key`'s plan once it landed: the row and the round,

@@ -442,7 +442,7 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     let burned = loop {
         assert!(start.elapsed() < epoch * 4, "the watchdog never burned");
         let looked = sn46_signer::watchdog::watch(&dog, e.netuid(), ours, &validator);
-        if let Ok(sn46_signer::watchdog::Watch::Burned { head }) = looked.await {
+        if let Ok(sn46_signer::watchdog::Watch::Burned { head, .. }) = looked.await {
             break head;
         }
         tokio::time::sleep(Duration::from_secs(6)).await;

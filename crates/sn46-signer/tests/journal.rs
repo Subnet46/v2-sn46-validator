@@ -111,6 +111,31 @@ async fn mode_a_a_restart_before_the_commit_is_marked_landed_burns() {
     assert_eq!(settled.lines[0].carried.balance_after.units().get(), WORK, "the claim is carried");
 }
 
+/// The ledger took no landed mark when the commit landed: a restart now would burn over the
+/// commit, so none is welcome (the updater waits) until a later tick has journalled it. Then a
+/// restart keeps the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_a_a_commit_not_yet_journalled_holds_restarts_off_until_it_is() {
+    let w = World::mem_on(mode_a());
+    w.refuse_landed_marks(true);
+    let (mut first, key, commit) = committed(&w).await;
+    assert!(first.state().unjournalled().is_some());
+    assert!(!first.state().restart_welcome(), "a start now would burn over the commit");
+    w.fake.advance(1);
+    let _ = w.tick(&mut first).await;
+    assert!(!first.state().restart_welcome(), "still refused: still not welcome");
+    w.refuse_landed_marks(false);
+    w.fake.advance(1);
+    let _ = w.tick(&mut first).await;
+    let entry = w.ledger.source().commit_at(key).await.unwrap().expect("journalled");
+    assert_eq!(entry.commit_block, Some(commit.landed.block.get()), "marked by the later tick");
+    assert!(first.state().unjournalled().is_none());
+    assert!(first.state().restart_welcome(), "a start finds the commit now");
+    drop(first);
+    let (_, counted) = restarted(&w).await;
+    assert_eq!(counted, commit.row, "the real row counted");
+}
+
 /// The landed mark reached the ledger but its answer was lost (on both tries): the next tick's
 /// journal write finds the commit there, landed at its block, and that is the journal done, not
 /// a conflict to retry every tick until the reveal.
@@ -127,6 +152,27 @@ async fn mode_a_a_landed_mark_whose_answer_was_lost_is_journalled_at_the_next_ti
     w.fake.advance(1);
     let _ = w.tick(&mut first).await;
     assert!(first.state().unjournalled().is_none(), "journalled: a start finds the commit");
+}
+
+/// Codex pass 4: the commit landed but its mark did not, and the start comes at the boundary
+/// that reveals it, one block before the reveal lands (the DO localnet's lag). Our last write is
+/// the commit, whose block still holds the row before: not proof the row was never sent. The
+/// start says nothing it cannot know (no `too_late`).
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_a_a_commit_awaiting_its_reveal_at_a_start_is_not_called_unsent() {
+    let w = World::mem_on(mode_a());
+    w.fake.set_reveal_lag(1);
+    w.refuse_landed_marks(true);
+    let (first, key, _) = committed(&w).await;
+    let entry = w.ledger.source().commit_at(key).await.unwrap().expect("journalled");
+    assert_eq!(entry.commit_block, None, "its landed mark was lost");
+    drop(first);
+    w.refuse_landed_marks(false);
+    w.fake.advance(w.fake.blocks_to_epoch());
+    let mut second = w.primary(Faults::default());
+    let report = w.report(&mut second).await;
+    assert_eq!(report.recovery.outcome, Outcome::Done, "{report:?}");
+    assert!(!matches!(report.send.outcome, Outcome::Unsent(_)), "{report:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

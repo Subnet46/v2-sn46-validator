@@ -151,7 +151,7 @@ async fn first_burn_within_the_bound(
     let mut boundaries = 0u32;
     for _ in 0..=dead_man_bound_blocks(tempo) {
         let seen = watch(&dog, NETUID, Uid::new(0), &ours).await.unwrap();
-        if let Watch::Burned { head } = seen {
+        if let Watch::Burned { head, .. } = seen {
             let silent = head.get() - last_write;
             assert!(silent <= dead_man_bound_blocks(tempo), "burned {silent} blocks after");
             assert_eq!(boundaries, boundaries_before, "burned after {silent} blocks");

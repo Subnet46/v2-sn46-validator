@@ -41,6 +41,8 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           # `sn46-signer --version` names the release.
           export SN46_VERSION="$GITHUB_REF_NAME"
+          # The report names the revision the release record's git_rev must match.
+          export SN46_GIT_REV="$(git rev-parse HEAD)"
           export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo"
           cargo build --release --locked --target ${{ matrix.target }} -p sn46-signer -p sn46-audit
       - name: Package

@@ -16,6 +16,10 @@
 //! flags exist only in dev builds (X11). Mode A or B follows the chain: commit-reveal on means
 //! mode A. The process ticks every two seconds and logs what each operation of a tick met (a
 //! failed settlement, close, audit or send by name; a chain outage as one) instead of stopping.
+//!
+//! Under systemd each role writes its report and holds its round lock in `RUNTIME_DIRECTORY`
+//! (`health` module), which the updater reads to judge a release. A tick that runs past
+//! `TICK_MAX` (20 minutes) ends the process with 75; systemd starts it again.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -36,6 +40,10 @@ use sn46_signer::Signer;
 use sn46_signer::cycle::audit::ProcessAuditor;
 use sn46_signer::cycle::report::Outages;
 use sn46_signer::cycle::{Faults, Primary};
+use sn46_signer::health::{
+    Boundaries, EXIT_TICK_OVERRUN, RECONNECT_AFTER, Reporter, Role, TICK, TICK_MAX, View, WATCH,
+    restart_welcome,
+};
 use sn46_types::ids::{Hotkey, UnixMillis};
 use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
@@ -61,13 +69,8 @@ const VERSION: &str = match option_env!("SN46_VERSION") {
 const EXIT_CONFIG: u8 = 78;
 /// How long the start-up look at the ledger endpoint may take.
 const LEDGER_PROBE: Duration = Duration::from_secs(10);
-/// Between two looks of the watchdog.
-const WATCH: Duration = Duration::from_secs(6);
-/// Chain outages in a row after which the node connection is made anew.
-const RECONNECT_AFTER: u32 = 5;
-
-/// Between two ticks.
-const TICK: Duration = Duration::from_secs(2);
+/// How long the look at the chain's head for the report may take.
+const HEAD_WAIT: Duration = Duration::from_secs(30);
 
 fn now() -> UnixMillis {
     let since =
@@ -291,11 +294,21 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
     let mut primary = Primary::new(signer, auditor, faults, price, log.clone());
     let mut outages = Outages::new(RECONNECT_AFTER);
+    let mut health = reporter(Role::Primary)?;
     loop {
-        if !bound {
-            bound = bind_keys(&primary.signer.source, auditor_key, &binder, &mut said).await;
-        }
-        let report = primary.tick().await;
+        note(health.begin(now().get()));
+        let ticked = tokio::time::timeout(TICK_MAX, async {
+            if !bound {
+                bound = bind_keys(&primary.signer.source, auditor_key, &binder, &mut said).await;
+            }
+            primary.tick().await
+        });
+        let Ok(report) = ticked.await else {
+            note(health.overrun(now().get()));
+            return Err(overrun());
+        };
+        let restart = primary_restart_ok(&primary, &report).await;
+        note(health.tick_end(now().get(), &report, restart));
         for event in report.events() {
             log.log(now(), &event);
         }
@@ -312,6 +325,71 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     }
 }
 
+/// The process's reporter, or a stop when its runtime directory cannot be used.
+fn reporter(role: Role) -> Result<Reporter, Stop> {
+    Reporter::from_env(role, now().get())
+        .map_err(|e| Stop::later(format!("runtime directory (report and lock): {e}")))
+}
+
+/// A report that could not be written: said, and the process goes on (the updater then sees a
+/// silent unit, which is the truth).
+fn note(written: std::io::Result<()>) {
+    if let Err(e) = written {
+        complain(&format!("writing the report: {e}"));
+    }
+}
+
+fn overrun() -> Stop {
+    Stop {
+        status: EXIT_TICK_OVERRUN,
+        text: format!("a tick ran past {} s; exiting for a fresh start", TICK_MAX.as_secs()),
+    }
+}
+
+/// Whether a restart is welcome after this tick: no close owed, no row waiting to be sent, no
+/// commit still to be journalled and the boundary not near; or the runtime left this release
+/// behind ([`restart_welcome`]).
+async fn primary_restart_ok(
+    primary: &Primary<LiveChain, HttpSource, ProcessAuditor>,
+    report: &sn46_signer::cycle::report::TickReport,
+) -> bool {
+    use sn46_chain::ChainClient as _;
+    let idle = primary.state().restart_welcome();
+    if report.runtime_changed() || !idle {
+        return restart_welcome(report.runtime_changed(), idle, None);
+    }
+    let Some((last_epoch, tempo)) = primary.epoch_shape() else { return false };
+    let Ok(Ok(tip)) = tokio::time::timeout(HEAD_WAIT, primary.signer.chain.tip()).await else {
+        return false;
+    };
+    let view = View { head: tip.block.get(), last_epoch: last_epoch.get(), tempo };
+    restart_welcome(false, idle, Some(view))
+}
+
+/// One look of the watchdog, with its report and round lock around it; `None` when it ran past
+/// `TICK_MAX`.
+async fn look(
+    health: &mut Reporter,
+    boundaries: &mut Boundaries,
+    looking: impl Future<Output = Result<sn46_signer::watchdog::Watch, sn46_chain::ClientError>>,
+) -> Option<Result<sn46_signer::watchdog::Watch, sn46_chain::ClientError>> {
+    note(health.begin(now().get()));
+    let Ok(looked) = tokio::time::timeout(TICK_MAX, looking).await else {
+        note(health.overrun(now().get()));
+        return None;
+    };
+    let shape = looked.as_ref().ok().map(sn46_signer::watchdog::Watch::epoch);
+    let decided = boundaries.look(shape.map(|s| s.last_epoch.get()), looked.is_ok());
+    let view = looked.as_ref().ok().map(|w| {
+        let shape = w.epoch();
+        View { head: w.head().get(), last_epoch: shape.last_epoch.get(), tempo: shape.tempo }
+    });
+    let left_behind = matches!(looked, Err(sn46_chain::ClientError::RuntimeMismatch { .. }));
+    let restart = restart_welcome(left_behind, true, view);
+    note(health.check_end(now().get(), looked.is_ok(), restart, decided));
+    Some(looked)
+}
+
 async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Stop> {
     use sn46_signer::watchdog::{Watch, watch_with};
     let deploy = deployment(file)?;
@@ -323,8 +401,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &ours).await?;
     let mut outages = 0u32;
     let mut known = None;
+    let mut health = reporter(Role::Watchdog)?;
+    let mut boundaries = Boundaries::default();
     loop {
-        let looked = watch_with(&chain, config.netuid, config.burn_uid, &ours, &mut known).await;
+        let looking = watch_with(&chain, config.netuid, config.burn_uid, &ours, &mut known);
+        let Some(looked) = look(&mut health, &mut boundaries, looking).await else {
+            return Err(overrun());
+        };
         outages = if matches!(looked, Err(sn46_chain::ClientError::Unavailable)) {
             outages.saturating_add(1)
         } else {
@@ -337,13 +420,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
             outages = 0;
         }
         match looked {
-            Ok(Watch::Quiet { head, primary_seen_blocks_ago }) => {
+            Ok(Watch::Quiet { head, primary_seen_blocks_ago, .. }) => {
                 let ago = u32::try_from(primary_seen_blocks_ago).unwrap_or(u32::MAX);
                 let beat =
                     EpochEvent::SecondSubmitterHeartbeat { head, primary_seen_blocks_ago: ago };
                 log.log(now(), &beat);
             }
-            Ok(Watch::Burned { head }) => {
+            Ok(Watch::Burned { head, .. }) => {
                 let block = sn46_types::ids::Block::new(head.get());
                 if let Some(epoch) =
                     sn46_types::ids::EpochId::new(config.network, config.netuid, block, block)

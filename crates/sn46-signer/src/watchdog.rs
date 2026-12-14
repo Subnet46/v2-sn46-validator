@@ -42,9 +42,29 @@ pub fn dead_man_bound_blocks(tempo: u16) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Watch {
     /// The primary wrote this epoch or the one before, or the epoch is not yet near its end.
-    Quiet { head: Block, primary_seen_blocks_ago: u64 },
+    Quiet { head: Block, primary_seen_blocks_ago: u64, epoch: Shape },
     /// The primary was silent: the burn row was written (set, or committed in mode A).
-    Burned { head: Block },
+    Burned { head: Block, epoch: Shape },
+}
+
+/// The epoch the look saw: its last boundary and tempo (for the updater's report).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub last_epoch: Block,
+    pub tempo: u16,
+}
+
+impl Watch {
+    pub const fn head(&self) -> Block {
+        match self {
+            Self::Quiet { head, .. } | Self::Burned { head, .. } => *head,
+        }
+    }
+    pub const fn epoch(&self) -> Shape {
+        match self {
+            Self::Quiet { epoch, .. } | Self::Burned { epoch, .. } => *epoch,
+        }
+    }
 }
 
 /// One look; writes the burn row when the dead-man rule says so.
@@ -87,15 +107,16 @@ pub async fn watch_with<C: ChainClient>(
     };
     let last = chain.last_update(netuid, us).await?;
     let seen = head.get().saturating_sub(last.get());
+    let shape = Shape { last_epoch: epoch, tempo: params.tempo };
     if !near_end || primary_alive(chain, netuid, ours, &params, last).await? {
-        return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
+        return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen, epoch: shape });
     }
     let graph = chain.metagraph(netuid).await?;
     let now_us = graph.uid_of(ours).ok_or(ClientError::NoNeuron)?;
     if now_us != us {
         // Our UID moved: judge again with the right `LastUpdate` at the next check.
         *known = Some((now_us, epoch));
-        return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen });
+        return Ok(Watch::Quiet { head, primary_seen_blocks_ago: seen, epoch: shape });
     }
     let burn = match checked_row(params.mode, burn_uid, &graph, ours) {
         Ok(burn) => burn,
@@ -113,7 +134,7 @@ pub async fn watch_with<C: ChainClient>(
         chain.set_weights(netuid, &burn).await?;
     }
     debug_assert!(burn.entries().is_empty(), "the watchdog writes nothing but burn");
-    Ok(Watch::Burned { head })
+    Ok(Watch::Burned { head, epoch: shape })
 }
 
 /// Whether our hotkey's last write (`last`, its `LastUpdate`) is the primary's, in this epoch or

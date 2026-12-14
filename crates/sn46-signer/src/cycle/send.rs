@@ -4,6 +4,7 @@
 use sn46_chain::{ChainClient, ClientError, Committed, Landed, Refusal, commit_for_next_boundary};
 use sn46_epoch::source::EpochSource;
 use sn46_epoch::view::payout_metagraph;
+use sn46_log::Detail;
 use sn46_log::events::EpochEvent;
 use sn46_payout::submit::read_back;
 use sn46_payout::summary::Standing;
@@ -11,8 +12,8 @@ use sn46_types::epoch::WeightRow;
 use sn46_types::ids::{Block, Hotkey, Uid};
 
 use super::audit::Auditor;
-use super::report::{Outcome, Step, TickReport, Wait};
-use super::state::{Audit, BurnWay, Planned};
+use super::report::{Outcome, Step, TickReport, Unsent, Wait};
+use super::state::{Audit, BurnWay, Parked, Planned};
 use super::{Primary, now};
 use crate::SignerError;
 use crate::burn::checked_row;
@@ -72,8 +73,11 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             Err(e) => return self.failure(e.into(), None).await,
         };
         if self.state.planned().is_some_and(|p| now_epoch > p.closed.summary.claim_epoch.end()) {
-            self.state.park();
-            return Outcome::NotDue;
+            return match self.state.park() {
+                Some(parked) => self.unsent(parked, Unsent::TooLate),
+                // Parked once the row before it is settled, and said then.
+                None => Outcome::NotDue,
+            };
         }
         let planned = match self.state.take_plan() {
             Ok(Some(planned)) => planned,
@@ -107,6 +111,28 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
                 }
             }
         }
+    }
+
+    /// A closed row that is never sent: said as `SendFailed` (no row of its own pays at the
+    /// boundary after it; its claims carry), and its send step.
+    pub(super) fn unsent(&self, parked: Parked, why: Unsent) -> Outcome {
+        let detail = match (why, parked.audit) {
+            (Unsent::TooLate, Audit::Passed) => {
+                "closed and audited after its send window: the chain is past the boundary after \
+                 its epoch, so its row is not sent and its claims carry"
+            }
+            (Unsent::TooLate, Audit::NotPassed | Audit::Deferred) => {
+                "closed after its send window with no signed ok: the burn row it stood for is not \
+                 sent for it, and its claims carry"
+            }
+            (Unsent::NotReplanned, _) => {
+                "a start found its row closed and no landed commit of it in the journal: mode A \
+                 plans no row again, the burn row goes and its claims carry"
+            }
+        };
+        let (epoch, detail) = (parked.epoch, Detail::from_untrusted(detail));
+        self.log.log(now(), &EpochEvent::SendFailed { epoch, why: why.as_str(), detail });
+        Outcome::Unsent(why)
     }
 
     /// Writes the burn row owed, if any, the way the chain takes it now. It waits on the rate

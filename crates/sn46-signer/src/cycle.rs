@@ -34,8 +34,8 @@ use sn46_payout::summary::Settlement;
 use sn46_types::ids::{Block, EpochId, Uid, UnixMillis};
 
 use self::audit::Auditor;
-use self::report::{Failure, Outcome, Step, TickReport};
-use self::state::{Illegal, Recovery, Seen, State};
+use self::report::{Failure, Outcome, Step, TickReport, Unsent};
+use self::state::{Illegal, Parked, Recovery, Seen, State};
 use crate::{Signer, SignerError};
 
 /// Fault injection, dev builds only (X11).
@@ -58,10 +58,15 @@ pub struct Primary<C, S, A> {
     /// The claim epoch that ended at the chain's last boundary: the one this epoch's row pays,
     /// and the one an operation with no epoch of its own is reported under.
     epoch: Option<EpochId>,
+    /// The chain's last epoch block and tempo as the last tick read them.
+    shape: Option<(Block, u16)>,
     /// The settlement of the last paid epoch: the idle counts the next one starts from.
     previous: Option<Settlement>,
     /// The metagraph read once per tick (a full read is ~30 s on the finney entrypoint).
     graph: std::sync::Mutex<Option<Metagraph>>,
+    /// A row a start found unsent whose reveal window had not ended (its commit, if any, may
+    /// still reveal), with the row a reveal would store: decided at a later tick.
+    undecided: Option<(Parked, Vec<(Uid, u16)>)>,
 }
 
 /// The longest settlement a tick waits for: a hung database or node must not hold the loop.
@@ -100,8 +105,10 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             log,
             state: State::new(),
             epoch: None,
+            shape: None,
             previous: None,
             graph: std::sync::Mutex::new(None),
+            undecided: None,
         }
     }
 
@@ -113,6 +120,12 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// What the cycle holds now.
     pub const fn state(&self) -> &State {
         &self.state
+    }
+
+    /// The chain's last epoch block and tempo as the last tick read them: with the head, how
+    /// near the next boundary is (the updater's report).
+    pub const fn epoch_shape(&self) -> Option<(Block, u16)> {
+        self.shape
     }
 
     /// One step. Safe to call often. Every operation is tried that an earlier one's outcome
@@ -131,15 +144,19 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         if self.state.recovery() == Recovery::Owed {
             // Bounded: a stalled database must not keep the safety burn below from running.
             let recovered = bounded(SETTLE_LIMIT, "recovery", self.recover(params.commit_reveal));
-            if let Err(e) = recovered.await {
-                // The safety burn does not wait for the database: write it, then say what the
-                // recovery was about (that asks the ledger and the node once more).
-                self.state.owe_burn();
-                self.within_epoch(params.commit_reveal, &mut report).await;
-                report.recovery = self.recovery_failed(e).await;
-                return report;
-            }
+            let send = match recovered.await {
+                Ok(send) => send,
+                Err(e) => {
+                    // The safety burn does not wait for the database: write it, then say what the
+                    // recovery was about (that asks the ledger and the node once more).
+                    self.state.owe_burn();
+                    self.within_epoch(params.commit_reveal, &mut report).await;
+                    report.recovery = self.recovery_failed(e).await;
+                    return report;
+                }
+            };
             report.recovery = Step { epoch: self.epoch, outcome: Outcome::Done };
+            report.send = send;
         }
         if let Err(illegal) = self.after_recovery(&params, &mut report).await {
             report.close = Step { epoch: self.epoch, outcome: Outcome::failed(illegal.into()) };
@@ -155,6 +172,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         let config = self.signer.config;
         let params = self.signer.chain.subnet(config.netuid).await?;
         let end = params.last_epoch_block;
+        self.shape = Some((end, params.tempo));
         if self.epoch.is_none_or(|epoch| epoch.end() != end) {
             let before = Block::new(end.get().saturating_sub(1));
             let previous = self.signer.chain.last_epoch_at(config.netuid, before).await.ok();
@@ -179,8 +197,14 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             }
             report.safety_burn = self.write_owed_burn(params.commit_reveal).await;
         }
+        if let Some(send) = self.decide_unsent().await {
+            report.send = send;
+        }
         report.settle = self.settle_due().await;
-        self.state.cross(boundary)?;
+        if let Some(parked) = self.state.cross(boundary)? {
+            let outcome = self.unsent(parked, Unsent::TooLate);
+            report.send = Step { epoch: Some(parked.epoch), outcome };
+        }
         (report.close, report.audit) = self.close_if_due().await;
         self.within_epoch(params.commit_reveal, report).await;
         Ok(())

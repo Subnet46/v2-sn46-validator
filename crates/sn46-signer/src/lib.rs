@@ -11,7 +11,8 @@
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
 //! - [`cycle::settle`]: after the row paid, the credits settled against the claim epoch, rest
 //!   carried;
-//! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet).
+//! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet);
+//! - [`health`]: the report line and the round lock the updater judges a release by.
 //!
 //! - [`watchdog`]: the burn-only dead-man submitter, holding our hotkey; it never builds a row.
 #![forbid(unsafe_code)]
@@ -22,6 +23,7 @@ compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in
 pub mod burn;
 pub mod cycle;
 pub mod gate;
+pub mod health;
 pub mod start;
 pub mod submit;
 pub mod watchdog;

@@ -31,7 +31,7 @@
 //! journalled commit given to anything but the uncommitted row taken up at a start.
 
 use sn46_chain::Committed;
-use sn46_types::ids::Block;
+use sn46_types::ids::{Block, EpochId};
 
 use super::close::Closed;
 
@@ -87,6 +87,14 @@ pub enum BurnWay {
     Set,
     /// Mode A: committed for the next boundary.
     Commit,
+}
+
+/// A plan parked unsent: its claim epoch and what its audit said. Its row never goes out; the
+/// caller logs and reports that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parked {
+    pub epoch: EpochId,
+    pub audit: Audit,
 }
 
 /// What a boundary read meant to the cursor.
@@ -168,6 +176,14 @@ impl State {
 
     pub const fn pending_close(&self) -> Option<PendingClose> {
         self.close
+    }
+
+    /// Whether a restart would interrupt nothing the cycle holds: no close is owed and no row
+    /// waits to be sent. A row planned and not yet sent (it waits for the rate limit, or its
+    /// send failed and is tried again) is sent only in the epoch after the one it closed: a
+    /// restart there costs a recovery first, and may cost the row its epoch.
+    pub const fn restart_welcome(&self) -> bool {
+        self.close.is_none() && self.planned.is_none() && self.unjournalled().is_none()
     }
 
     /// Mode A: the commit of the sent row, while the journal does not hold it as landed. A
@@ -274,17 +290,18 @@ impl State {
         }
     }
 
-    /// Moves the cursor to `boundary`. On a crossing a plan never sent is parked and the close of
-    /// the epoch that ended becomes owed, in place of any older one (the next close claims that
-    /// one's work from the watermark).
-    pub fn cross(&mut self, boundary: Block) -> Result<(), Illegal> {
+    /// Moves the cursor to `boundary`. On a crossing a plan never sent is parked (returned) and the
+    /// close of the epoch that ended becomes owed, in place of any older one (the next close
+    /// claims that one's work from the watermark).
+    pub fn cross(&mut self, boundary: Block) -> Result<Option<Parked>, Illegal> {
         let seen = self.see(boundary)?;
         self.boundary = Some(boundary);
+        let mut parked = None;
         if let Seen::Crossed { to, .. } = seen {
-            self.park();
+            parked = self.park();
             self.close = Some(PendingClose { to, tried: false });
         }
-        Ok(())
+        Ok(parked)
     }
 
     /// The pending close stored its summary and its plan is held.
@@ -336,13 +353,15 @@ impl State {
     }
 
     /// A plan never sent is kept for its settlement as sent without a commit, once no earlier
-    /// sent row waits; until then it stays planned.
-    pub fn park(&mut self) {
-        if self.sent.is_none()
-            && let Some(planned) = self.planned.take()
-        {
-            self.sent = Some(Sent { closed: planned.closed, commit: None, journalled: false });
+    /// sent row waits (returned then); until then it stays planned.
+    pub fn park(&mut self) -> Option<Parked> {
+        if self.sent.is_some() {
+            return None;
         }
+        let planned = self.planned.take()?;
+        let parked = Parked { epoch: planned.closed.summary.claim_epoch, audit: planned.audit };
+        self.sent = Some(Sent { closed: planned.closed, commit: None, journalled: false });
+        Some(parked)
     }
 
     /// The plan, taken out to be sent: given back with [`Self::keep_plan`] or [`Self::mark_sent`].

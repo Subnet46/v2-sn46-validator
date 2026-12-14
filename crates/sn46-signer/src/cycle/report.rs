@@ -92,6 +92,28 @@ impl Wait {
     }
 }
 
+/// Why a closed row is never sent. Decided, not a failure of the send: the row's claims carry
+/// to the next close. Each is logged as `SendFailed` where it is decided (a tick may decide one
+/// row unsent and send a later one), not from the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    /// The close and its audit ended after the epoch the row is sent in (a row is paid only at
+    /// the boundary after its claim epoch's successor).
+    TooLate,
+    /// Mode A, at a start: the row was closed and its commit is not journalled as landed. Mode A
+    /// plans nothing again; the burn row goes.
+    NotReplanned,
+}
+
+impl Unsent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLate => "too_late",
+            Self::NotReplanned => "not_replanned",
+        }
+    }
+}
+
 /// Why an operation failed, in one word for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
@@ -218,6 +240,8 @@ pub enum Outcome {
     Done,
     Waiting(Wait),
     Failed(Failure),
+    /// The send only: decided never to go out.
+    Unsent(Unsent),
 }
 
 impl Outcome {
@@ -235,7 +259,7 @@ impl Outcome {
 
     /// Whether the operation is out of the way of the ones after it.
     pub const fn clear(&self) -> bool {
-        matches!(self, Self::NotDue | Self::Done)
+        matches!(self, Self::NotDue | Self::Done | Self::Unsent(_))
     }
 }
 
@@ -292,6 +316,12 @@ impl TickReport {
         })
     }
 
+    /// Whether an operation was refused because a runtime upgrade changed an item the client
+    /// uses. Every read and write is then refused until a release made for the runtime runs.
+    pub fn runtime_changed(&self) -> bool {
+        self.failures().any(|(_, _, failure)| failure.error.runtime_changed().is_some())
+    }
+
     /// Whether the node connection failed in any operation: one outage a tick, however many
     /// operations met it. A pruned read is one too: the client answers it as it answers a node
     /// that is down, and a reconnect is as due as before.
@@ -303,7 +333,8 @@ impl TickReport {
     /// `ChainUnavailable` when the node did not answer, naming the operations that met it; one
     /// `ChainSettingChanged` per item a runtime upgrade changed; `CloseWaiting` for a close that
     /// waits. `ChainUnavailable` also stands in for a failure before any epoch was read (the
-    /// other events need one).
+    /// other events need one). An unsent row is not a failure: its `SendFailed` is logged where
+    /// it was decided ([`Unsent`]).
     pub fn events(&self) -> Vec<EpochEvent> {
         let mut events = Vec::new();
         let mut down: Vec<&'static str> = Vec::new();
