@@ -185,6 +185,16 @@ fn neuron(uid: u16, hotkey: [u8; 32], coldkey: [u8; 32], stake: u64, permit: boo
 
 /// UID 0 the owner's (the burn UID), UID 1 our validator (stake leader), UID 5 the miner.
 pub fn chain(mode: ConsensusMode, commit_reveal: bool) -> FakeChain {
+    chain_with(mode, commit_reveal, None)
+}
+
+/// The same under null consensus with UID 2, another validator with a permit and less stake
+/// than ours until a test gives it more.
+pub fn chain_with_a_rival() -> FakeChain {
+    chain_with(ConsensusMode::Null, false, Some(neuron(2, [12; 32], [13; 32], 1, true)))
+}
+
+fn chain_with(mode: ConsensusMode, commit_reveal: bool, rival: Option<Neuron>) -> FakeChain {
     let fake = FakeChain::new(FakeSubnet {
         runtime: Runtime { spec_version: 497 },
         params: SubnetParams {
@@ -199,11 +209,15 @@ pub fn chain(mode: ConsensusMode, commit_reveal: bool) -> FakeChain {
             version_key: 0,
         },
         owner_coldkey: Coldkey::from_public_key([1; 32]),
-        neurons: vec![
-            neuron(0, [10; 32], [1; 32], 0, false),
-            neuron(1, VALIDATOR, [11; 32], 1_000_000, true),
-            neuron(5, MINER, [15; 32], 0, false),
-        ],
+        neurons: [
+            Some(neuron(0, [10; 32], [1; 32], 0, false)),
+            Some(neuron(1, VALIDATOR, [11; 32], 1_000_000, true)),
+            rival,
+            Some(neuron(5, MINER, [15; 32], 0, false)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         emission_per_block: 1_000_000_000,
     });
     fake.set_moving_price(MOVING_PRICE_BITS);

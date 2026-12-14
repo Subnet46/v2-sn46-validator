@@ -46,12 +46,24 @@ pub enum SignerError {
     Epoch(#[from] sn46_epoch::EpochError),
     #[error("chain: {0}")]
     Chain(#[from] sn46_chain::ClientError),
-    #[error("ledger: {0}")]
-    Ledger(String),
+    #[error("{what} timed out")]
+    TimedOut { what: &'static str },
+    #[error("an epoch of no blocks")]
+    EmptyEpoch,
+    #[error("a stored summary does not parse")]
+    StoredSummaryUnreadable,
+    #[error("the burn row is refused by the pre-submit checks: {0}")]
+    BurnRefused(sn46_payout::submit::SubmitRefusal),
+    #[error("no watermark is recorded for the epoch yet")]
+    NoWatermark,
+    #[error("the chain's credits do not form a credit list: {0}")]
+    Credits(#[from] sn46_types::epoch::CreditedError),
     #[error("summary: {0}")]
     Summary(#[from] sn46_payout::summary::SummaryError),
     #[error("the auditor did not run: {0}")]
     Auditor(String),
+    #[error("the auditor gave the summary no signed ok")]
+    AuditRefused,
     #[error("a summary for this epoch is already stored with another hash")]
     OtherSummaryStored,
     #[error("settle: {0}")]
@@ -60,6 +72,8 @@ pub enum SignerError {
     Price(#[from] sn46_audit::price::PriceError),
     #[error("the cycle refused a move: {0}")]
     Cycle(#[from] cycle::state::Illegal),
+    #[error("the row read back from the chain is not the row sent")]
+    ReadBackMismatch,
 }
 
 impl SignerError {

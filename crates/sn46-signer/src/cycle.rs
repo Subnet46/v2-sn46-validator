@@ -10,11 +10,13 @@
 //! 4. within the epoch, mode B puts the burn row back first (C5) and then sets the plan; mode A
 //!    commits it ([`send`]). The gate runs again right before every send.
 //!
-//! What is held between ticks, and the moves between its parts, is [`state`].
+//! What is held between ticks, and the moves between its parts, is [`state`]. What a tick did,
+//! operation by operation, is its [`report`]: no operation's error hides another's.
 
 pub mod audit;
 pub mod close;
 mod recover;
+pub mod report;
 mod send;
 pub mod settle;
 pub mod state;
@@ -22,14 +24,17 @@ pub mod state;
 use std::sync::Arc;
 
 use sn46_audit::price::QuoteCache;
-use sn46_chain::{ChainClient, ClientError, Metagraph};
+use sn46_chain::live::RECENT_BLOCKS;
+use sn46_chain::{ChainClient, ClientError, Metagraph, SubnetParams};
+use sn46_epoch::epoch_between;
 use sn46_epoch::source::EpochSource;
 use sn46_log::sink::Logger;
 use sn46_payout::summary::Settlement;
-use sn46_types::ids::{Uid, UnixMillis};
+use sn46_types::ids::{Block, EpochId, Uid, UnixMillis};
 
 use self::audit::Auditor;
-use self::state::{Recovery, Seen, State};
+use self::report::{Failure, Outcome, Step, TickReport};
+use self::state::{Illegal, Recovery, Seen, State};
 use crate::{Signer, SignerError};
 
 /// Fault injection, dev builds only (X11).
@@ -49,6 +54,9 @@ pub struct Primary<C, S, A> {
     pub price: QuoteCache,
     log: Arc<Logger>,
     state: State,
+    /// The claim epoch that ended at the chain's last boundary: the one this epoch's row pays,
+    /// and the one an operation with no epoch of its own is reported under.
+    epoch: Option<EpochId>,
     /// The settlement of the last paid epoch: the idle counts the next one starts from.
     previous: Option<Settlement>,
     /// The metagraph read once per tick (a full read is ~30 s on the finney entrypoint).
@@ -60,15 +68,13 @@ const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// The longest close and audit a tick waits for.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// `future`, or a `Ledger` error naming `what` once `limit` has passed.
+/// `future`, or `TimedOut` naming `what` once `limit` has passed.
 async fn bounded<T>(
     limit: std::time::Duration,
     what: &'static str,
     future: impl std::future::Future<Output = Result<T, SignerError>>,
 ) -> Result<T, SignerError> {
-    tokio::time::timeout(limit, future)
-        .await
-        .unwrap_or_else(|_| Err(SignerError::Ledger(format!("{what} timed out"))))
+    tokio::time::timeout(limit, future).await.unwrap_or(Err(SignerError::TimedOut { what }))
 }
 
 fn now() -> UnixMillis {
@@ -92,6 +98,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             price,
             log,
             state: State::new(),
+            epoch: None,
             previous: None,
             graph: std::sync::Mutex::new(None),
         }
@@ -107,35 +114,90 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         &self.state
     }
 
-    /// One step. Safe to call often; returns the first error after doing all it could.
-    pub async fn tick(&mut self) -> Result<(), SignerError> {
+    /// One step. Safe to call often. Every operation is tried that an earlier one's outcome
+    /// does not rule out, and each is in the report with its own outcome.
+    pub async fn tick(&mut self) -> TickReport {
         self.forget_graph();
-        let netuid = self.signer.config.netuid;
-        let params = self.signer.chain.subnet(netuid).await?;
+        let mut report = TickReport::default();
+        let params = match self.read_subnet().await {
+            Ok(params) => params,
+            Err(e) => {
+                report.subnet = Step { epoch: self.epoch, outcome: Outcome::failed(e) };
+                return report;
+            }
+        };
+        report.subnet = Step { epoch: self.epoch, outcome: Outcome::Done };
         if self.state.recovery() == Recovery::Owed {
             // Bounded: a stalled database must not keep the safety burn below from running.
             let recovered = bounded(SETTLE_LIMIT, "recovery", self.recover(params.commit_reveal));
             if let Err(e) = recovered.await {
-                // The safety burn does not wait for the database: write it, then report.
+                // The safety burn does not wait for the database: write it, then say what the
+                // recovery was about (that asks the ledger and the node once more).
                 self.state.owe_burn();
-                let _ = self.within_epoch(params.commit_reveal).await;
-                return Err(e);
+                self.within_epoch(params.commit_reveal, &mut report).await;
+                report.recovery = self.recovery_failed(e).await;
+                return report;
             }
+            report.recovery = Step { epoch: self.epoch, outcome: Outcome::Done };
         }
-        let epoch = params.last_epoch_block;
-        if matches!(self.state.see(epoch)?, Seen::Crossed { .. }) {
+        if let Err(illegal) = self.after_recovery(&params, &mut report).await {
+            report.close = Step { epoch: self.epoch, outcome: Outcome::failed(illegal.into()) };
+        }
+        report
+    }
+
+    /// The subnet's parameters, and on a new boundary the epoch that ended there. That epoch
+    /// only names the tick's report, and its start is read a block before the boundary: late in
+    /// an epoch a node without an archive no longer holds that block. The tick goes on without
+    /// the name then (the recovery and the safety burn need the head only), and asks again.
+    async fn read_subnet(&mut self) -> Result<SubnetParams, SignerError> {
+        let config = self.signer.config;
+        let params = self.signer.chain.subnet(config.netuid).await?;
+        let end = params.last_epoch_block;
+        if self.epoch.is_none_or(|epoch| epoch.end() != end) {
+            let before = Block::new(end.get().saturating_sub(1));
+            let previous = self.signer.chain.last_epoch_at(config.netuid, before).await.ok();
+            self.epoch = previous
+                .and_then(|previous| epoch_between(config.network, config.netuid, previous, end));
+        }
+        Ok(params)
+    }
+
+    /// The tick once the recovery is done: the boundary, the settlement, the close, the sends.
+    async fn after_recovery(
+        &mut self,
+        params: &SubnetParams,
+        report: &mut TickReport,
+    ) -> Result<(), Illegal> {
+        let boundary = params.last_epoch_block;
+        if matches!(self.state.see(boundary)?, Seen::Crossed { .. }) {
             // Mode B: the burn row goes back before anything slow (settling, the close and its
             // audit), so the last real row does not pay again meanwhile.
             if !params.commit_reveal {
                 self.state.owe_burn();
             }
-            let _ = self.write_owed_burn(params.commit_reveal).await;
+            report.safety_burn = self.write_owed_burn(params.commit_reveal).await;
         }
-        let settled = bounded(SETTLE_LIMIT, "settlement", self.settle_due()).await;
-        self.state.cross(epoch)?;
-        let closed = self.close_if_due().await;
-        let sent = self.within_epoch(params.commit_reveal).await;
-        settled.and(closed).and(sent)
+        report.settle = self.settle_due().await;
+        self.state.cross(boundary)?;
+        (report.close, report.audit) = self.close_if_due().await;
+        self.within_epoch(params.commit_reveal, report).await;
+        Ok(())
+    }
+
+    /// A failure of an operation whose oldest read is at `read_at`. When the node did not answer
+    /// but answers its head, and that block is further back than a node without an archive is
+    /// trusted to hold, the failure says how far: the block was pruned, the node is not down.
+    async fn failure(&self, error: SignerError, read_at: Option<Block>) -> Outcome {
+        let mut pruned_behind = None;
+        if error.is_outage()
+            && let Some(block) = read_at
+            && let Ok(head) = self.signer.chain.head().await
+        {
+            let behind = head.block.get().saturating_sub(block.get());
+            pruned_behind = (behind > RECENT_BLOCKS).then_some(behind);
+        }
+        Outcome::Failed(Failure { error, pruned_behind })
     }
 
     fn forget_graph(&self) {

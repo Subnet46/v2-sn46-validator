@@ -13,6 +13,7 @@ use sn46_epoch::source::EpochSource;
 use sn46_signer::SignerError;
 use sn46_signer::cycle::Faults;
 use sn46_signer::cycle::audit::Auditor;
+use sn46_signer::cycle::report::Outcome;
 use sn46_types::epoch::ConsensusMode;
 use sn46_types::ids::{Hotkey, Uid};
 use world::common::{self, MINER, NETUID, VALIDATOR, config};
@@ -218,11 +219,15 @@ mod cases {
         fake.advance(6);
         w.tick(&mut p).await.unwrap();
         fake.advance(fake.blocks_to_epoch());
-        w.tick(&mut p).await.unwrap();
+        // The close is stored and the audit is the one operation that failed, by name.
+        let report = w.report(&mut p).await;
+        assert_eq!(report.close.outcome, Outcome::Done);
+        assert_eq!(report.audit.outcome, Outcome::failed(SignerError::AuditRefused));
+        assert_eq!(report.failures().count(), 1, "{report:?}");
         fake.advance(6);
         w.tick(&mut p).await.unwrap();
         fake.advance(fake.blocks_to_epoch());
-        w.tick(&mut p).await.unwrap();
+        assert_eq!(w.tick(&mut p).await, Err(SignerError::AuditRefused));
         let carried = p.last_settlement().unwrap().lines.first().unwrap().carried;
         assert_eq!(carried.applied.units().get(), 0, "nothing paid while the audit fails");
         assert!(carried.balance_after.units().get() >= 1_000, "the claim is carried: {carried:?}");
@@ -232,7 +237,18 @@ mod cases {
         let mut p = w.primary(Faults { corrupt_readback: true, ..Faults::default() });
         w.tick(&mut p).await.unwrap();
         w.ledger.settle(&[(1, 1_000)]).await;
-        w.next_epoch(&mut p).await;
+        w.fake.advance(w.fake.blocks_to_epoch());
+        w.tick(&mut p).await.unwrap();
+        w.fake.advance(6);
+        // The row landed and read back as another: the send failed, whatever was closed and
+        // audited before it (the updater judges a release by this), and the row is kept for
+        // its settlement.
+        let sent = w.report(&mut p).await;
+        let why = sent.send.outcome.failure().map(sn46_signer::cycle::report::Failure::why);
+        assert_eq!(why, Some(sn46_signer::cycle::report::Why::ReadBack), "{sent:?}");
+        assert!(p.state().sent().is_some() && p.state().planned().is_none());
+        w.fake.advance(6);
+        w.tick(&mut p).await.unwrap();
         let ours = w.ours();
         assert_eq!(ours.weights(NETUID, Uid::new(1)).await.unwrap(), burn_row());
     }

@@ -172,7 +172,8 @@ type Live = Primary<LiveChain, PgSource, InProcess>;
 async fn tick(p: &mut Live, db: &TestDb) -> Result<(), SignerError> {
     let end = p.signer.chain.subnet(p.signer.config.netuid).await?.last_epoch_block;
     db.boundary(i64::try_from(end.get()).unwrap()).await;
-    p.tick().await
+    let report = p.tick().await;
+    report.failures().next().map_or(Ok(()), |(_, _, failure)| Err(failure.error.clone()))
 }
 
 /// The summary `summary` was built on.

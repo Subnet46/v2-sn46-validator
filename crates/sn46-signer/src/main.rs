@@ -8,11 +8,12 @@
 //! validator), 1 for the rest (a chain that cannot be reached at start). The systemd units do not
 //! restart after 2 or 78.
 //!
-//! The primary closes, audits, submits and settles every epoch (`primary` module). The watchdog
+//! The primary closes, audits, submits and settles every epoch (`cycle` module). The watchdog
 //! (on a second machine, with a copy of the hotkey) writes the burn row when the primary is
 //! silent near the end of an epoch (`watchdog` module); it reads no database. The fault
 //! flags exist only in dev builds (X11). Mode A or B follows the chain: commit-reveal on means
-//! mode A. The process ticks every two seconds and logs a chain outage instead of stopping.
+//! mode A. The process ticks every two seconds and logs what each operation of a tick met (a
+//! failed settlement, close, audit or send by name; a chain outage as one) instead of stopping.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -31,6 +32,7 @@ use sn46_log::events::EpochEvent;
 use sn46_log::sink::Logger;
 use sn46_signer::Signer;
 use sn46_signer::cycle::audit::ProcessAuditor;
+use sn46_signer::cycle::report::Outages;
 use sn46_signer::cycle::{Faults, Primary};
 use sn46_types::ids::{Hotkey, UnixMillis};
 use subxt_signer::SecretUri;
@@ -243,24 +245,20 @@ async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -
     let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
     let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
     let mut primary = Primary::new(signer, auditor, faults, price, log.clone());
-    let mut outages = 0u32;
+    let mut outages = Outages::new(RECONNECT_AFTER);
     loop {
-        if let Err(e) = primary.tick().await {
-            if let Some(what) = e.runtime_changed() {
-                log.log(now(), &EpochEvent::ChainSettingChanged { what });
-            }
-            let detail = sn46_log::Detail::from_untrusted(&e.to_string());
-            log.log(now(), &EpochEvent::ChainUnavailable { detail });
-            outages = if e.is_outage() { outages.saturating_add(1) } else { 0 };
-        } else {
-            outages = 0;
+        let report = primary.tick().await;
+        for event in report.events() {
+            log.log(now(), &event);
         }
+        // An outage counts once a tick, however many operations met it.
+        outages.note(&report);
         // The client does not reconnect by itself: a dropped node connection is made anew.
-        if outages >= RECONNECT_AFTER
+        if outages.due()
             && let Ok(chain) = connect_chain(&deploy, hotkey_pair(&deploy)?, &log).await
         {
             primary.signer.chain = chain;
-            outages = 0;
+            outages.reset();
         }
         tokio::time::sleep(TICK).await;
     }

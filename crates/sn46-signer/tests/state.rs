@@ -100,7 +100,7 @@ fn the_cursor_moves_forward_only_and_a_crossing_owes_the_close() {
     assert_eq!(state.see(to), Ok(Seen::Crossed { from, to }));
     assert_eq!(state.boundary(), Some(from), "seeing does not move the cursor");
     state.cross(to).unwrap();
-    assert_eq!(state.pending_close(), Some(PendingClose { from, to, tried: false }));
+    assert_eq!(state.pending_close(), Some(PendingClose { to, tried: false }));
     assert_eq!(state.cross(from), Err(Illegal::BoundaryBehind));
     assert_eq!(state.boundary(), Some(to));
 }

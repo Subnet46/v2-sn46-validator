@@ -11,6 +11,7 @@ use sn46_epoch::source::EpochSource;
 use sn46_types::trust::PublicKey;
 
 use super::Primary;
+use super::report::{Outcome, Step};
 use super::state::Audit;
 use crate::SignerError;
 
@@ -63,23 +64,33 @@ pub async fn audited_ok<S: EpochSource>(
 }
 
 impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
-    /// A plan taken up at a start without a verdict is audited now, its burn written first.
-    pub(super) async fn reaudit_planned(&mut self) {
-        let Some(planned) = self.state.planned().filter(|p| p.audit == Audit::Deferred) else {
-            return;
-        };
-        let hash = planned.closed.stored.hash;
-        let Ok(key) = key_of(&planned.closed.summary.claim_epoch) else {
-            self.state.audited(false);
-            return;
-        };
-        let mut passed = false;
-        if self.auditor.audit(key, self.faults.force_fail_audit).await.is_ok() {
-            let verdict = audited_ok(&self.signer.source, &self.signer.auditor, key, &hash);
-            passed = tokio::time::timeout(VERDICT_LIMIT, verdict)
-                .await
-                .is_ok_and(|ok| ok.unwrap_or(false));
+    /// Has summary `hash` of epoch `key` audited and reads the verdict within `limit`: done only
+    /// on a signed ok.
+    pub(super) async fn audit_now(&self, key: i64, hash: &[u8; 32], limit: Duration) -> Outcome {
+        if let Err(e) = self.auditor.audit(key, self.faults.force_fail_audit).await {
+            return Outcome::failed(e);
         }
-        self.state.audited(passed);
+        let verdict = audited_ok(&self.signer.source, &self.signer.auditor, key, hash);
+        match tokio::time::timeout(limit, verdict).await {
+            Ok(Ok(true)) => Outcome::Done,
+            Ok(Ok(false)) => Outcome::failed(SignerError::AuditRefused),
+            Ok(Err(e)) => Outcome::failed(e),
+            Err(_) => Outcome::failed(SignerError::TimedOut { what: "the verdict's read" }),
+        }
+    }
+
+    /// A plan taken up at a start without a verdict is audited now, its burn written first.
+    pub(super) async fn reaudit_planned(&mut self) -> Step {
+        let Some(planned) = self.state.planned().filter(|p| p.audit == Audit::Deferred) else {
+            return Step::default();
+        };
+        let claim = planned.closed.summary.claim_epoch;
+        let hash = planned.closed.stored.hash;
+        let outcome = match key_of(&claim) {
+            Ok(key) => self.audit_now(key, &hash, VERDICT_LIMIT).await,
+            Err(e) => Outcome::failed(e.into()),
+        };
+        self.state.audited(outcome == Outcome::Done);
+        Step { epoch: Some(claim), outcome }
     }
 }

@@ -42,11 +42,10 @@ pub enum Recovery {
     Done,
 }
 
-/// The close owed for the epoch `(from, to]`, retried within the epoch after `to` until its
-/// summary is stored.
+/// The close owed for the chain's epoch that ended at `to`, retried within the epoch after `to`
+/// until its summary is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingClose {
-    pub from: Block,
     pub to: Block,
     /// It failed once already: the burn it owes has been asked for.
     pub tried: bool,
@@ -94,7 +93,8 @@ pub enum Seen {
     First,
     /// The one already acted on.
     Same,
-    /// A new one: the epoch `(from, to]` ended and its close is owed.
+    /// A new one, `to`, after `from`, the last one acted on: the epoch that ended at `to` is
+    /// owed its close (boundaries between the two were missed; their work is in that close).
     Crossed { from: Block, to: Block },
 }
 
@@ -244,9 +244,9 @@ impl State {
     pub fn cross(&mut self, boundary: Block) -> Result<(), Illegal> {
         let seen = self.see(boundary)?;
         self.boundary = Some(boundary);
-        if let Seen::Crossed { from, to } = seen {
+        if let Seen::Crossed { to, .. } = seen {
             self.park();
-            self.close = Some(PendingClose { from, to, tried: false });
+            self.close = Some(PendingClose { to, tried: false });
         }
         Ok(())
     }

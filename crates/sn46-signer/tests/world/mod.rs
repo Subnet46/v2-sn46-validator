@@ -29,6 +29,7 @@ use sn46_epoch::source::{
 use sn46_log::Level;
 use sn46_log::sink::Logger;
 use sn46_signer::cycle::audit::Auditor;
+use sn46_signer::cycle::report::TickReport;
 use sn46_signer::cycle::{Faults, Primary};
 use sn46_signer::{Signer, SignerError};
 use sn46_types::epoch::{ConsensusMode, EpochSummary};
@@ -120,7 +121,13 @@ pub struct Faulty<S> {
     inner: S,
     down: Arc<AtomicBool>,
     no_payouts: Arc<AtomicBool>,
+    /// Our row on chain at each read of the latest summary refused while `down`.
+    chain: FakeClient,
+    rows_at_refusals: Rows,
 }
+
+/// Rows as `Weights` stored them, one per moment looked at.
+type Rows = Arc<std::sync::Mutex<Vec<Vec<(Uid, u16)>>>>;
 
 impl<S> Faulty<S> {
     fn up(&self) -> Result<&S, EpochError> {
@@ -151,6 +158,10 @@ impl<S: EpochSource> EpochSource for Faulty<S> {
         self.up()?.summary_at(key).await
     }
     async fn latest_summary(&self) -> Result<Option<StoredSummary>, EpochError> {
+        if self.down.load(Ordering::Acquire) {
+            let row = self.chain.weights(NETUID, Uid::new(1)).await.unwrap_or_default();
+            self.rows_at_refusals.lock().unwrap().push(row);
+        }
         self.up()?.latest_summary().await
     }
     async fn insert_verdict(&self, verdict: &Verdict, now_ms: u64) -> Result<Verdict, EpochError> {
@@ -223,6 +234,7 @@ pub struct World<L: Ledger> {
     pub ledger: L,
     down: Arc<AtomicBool>,
     no_payouts: Arc<AtomicBool>,
+    rows_at_refusals: Rows,
 }
 
 impl World<Mem> {
@@ -255,7 +267,8 @@ impl World<Pg> {
 impl<L: Ledger> World<L> {
     pub fn new(fake: FakeChain, ledger: L) -> Self {
         let off = || Arc::new(AtomicBool::new(false));
-        Self { fake, ledger, down: off(), no_payouts: off() }
+        let rows_at_refusals = Rows::default();
+        Self { fake, ledger, down: off(), no_payouts: off(), rows_at_refusals }
     }
 
     /// Our validator's chain client.
@@ -278,7 +291,14 @@ impl<L: Ledger> World<L> {
             inner: self.ledger.source(),
             down: self.down.clone(),
             no_payouts: self.no_payouts.clone(),
+            chain: self.ours(),
+            rows_at_refusals: self.rows_at_refusals.clone(),
         }
+    }
+
+    /// Our row on chain at each read of the latest summary the ledger refused while down.
+    pub fn rows_at_refusals(&self) -> Vec<Vec<(Uid, u16)>> {
+        self.rows_at_refusals.lock().unwrap().clone()
     }
 
     pub fn signer(&self, config: EpochConfig) -> Signer<FakeClient, Source<L>> {
@@ -328,8 +348,13 @@ impl<L: Ledger> World<L> {
         }
     }
 
-    /// One tick of `p`, the boundary job before it.
+    /// One tick of `p`, the boundary job before it: its first failure, if any.
     pub async fn tick<A: Auditor>(&self, p: &mut TestPrimary<L, A>) -> Result<(), SignerError> {
+        first_failure(&self.report(p).await)
+    }
+
+    /// One tick of `p`, the boundary job before it: what every operation did.
+    pub async fn report<A: Auditor>(&self, p: &mut TestPrimary<L, A>) -> TickReport {
         self.boundary().await;
         p.tick().await
     }
@@ -369,6 +394,11 @@ impl<L: Ledger> World<L> {
     pub async fn pays_the_miner(&self) -> bool {
         self.our_row().await.iter().any(|(uid, w)| *uid == Uid::new(5) && *w > 0)
     }
+}
+
+/// The error of the first operation of a tick that failed, if one did.
+pub fn first_failure(report: &TickReport) -> Result<(), SignerError> {
+    report.failures().next().map_or(Ok(()), |(_, _, failure)| Err(failure.error.clone()))
 }
 
 /// The all-burn row on UID 0 as `Weights` stores it.

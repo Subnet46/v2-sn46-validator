@@ -11,6 +11,7 @@ use sn46_types::epoch::WeightRow;
 use sn46_types::ids::{Block, Hotkey, Uid};
 
 use super::audit::Auditor;
+use super::report::{Outcome, Step, TickReport, Wait};
 use super::state::{Audit, BurnWay, Planned};
 use super::{Primary, now};
 use crate::SignerError;
@@ -18,7 +19,7 @@ use crate::gate::{Gate, Plan, plan};
 use crate::submit::{ReadBack, commit_plan, restore_burn, set_and_read_back};
 
 /// What a write of unknown outcome left on chain.
-enum Outcome {
+enum Wrote {
     /// `LastUpdate` did not move: nothing landed.
     Nothing,
     /// The row sent is stored, written at this block.
@@ -27,49 +28,100 @@ enum Outcome {
     Unknown,
 }
 
+/// What a send left on chain.
+enum Sent {
+    /// Mode B: the row, read back as sent.
+    Row,
+    /// Mode B: the write landed and the chain stores something else. The burn row is owed.
+    Mismatch,
+    /// Mode A: the commit.
+    Commit(Committed),
+}
+
 const fn too_fast(e: &SignerError) -> bool {
     matches!(e, SignerError::Chain(ClientError::Refused(Refusal::TooFast)))
 }
 
 impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// Mode B: the burn row back first, then the plan. Mode A: a burn commit when one is due,
-    /// else the plan, committed. A rate-limit refusal waits for the next tick.
-    pub(super) async fn within_epoch(&mut self, commit_reveal: bool) -> Result<(), SignerError> {
-        if !self.write_owed_burn(commit_reveal).await? {
-            return Ok(());
+    /// else the plan, committed. Into `report`: the burn's step (after an earlier try this tick),
+    /// the deferred audit's and the send's.
+    pub(super) async fn within_epoch(&mut self, commit_reveal: bool, report: &mut TickReport) {
+        let burn = self.write_owed_burn(commit_reveal).await;
+        let clear = burn.outcome.clear();
+        report.safety_burn = std::mem::take(&mut report.safety_burn).then(burn);
+        let Some(planned) = self.state.planned() else { return };
+        let epoch = Some(planned.closed.summary.claim_epoch);
+        if !clear {
+            // Nothing else is sent before the burn that is owed.
+            report.send = Step { epoch, outcome: Outcome::Waiting(Wait::BurnFirst) };
+            return;
         }
-        if self.state.planned().is_none() {
-            return Ok(());
-        }
-        self.reaudit_planned().await;
+        report.reaudit = self.reaudit_planned().await;
+        report.send = Step { epoch, outcome: self.send_planned(commit_reveal).await };
+    }
+
+    /// Sends the plan. A rate-limit refusal waits for the next tick.
+    async fn send_planned(&mut self, commit_reveal: bool) -> Outcome {
         // A plan is sent only in the epoch right after the one it closed: a later send would be
         // paid at another boundary than the one it is settled against. Missed, it is parked.
-        let now_epoch = self.signer.chain.subnet(self.signer.config.netuid).await?.last_epoch_block;
+        let now_epoch = match self.signer.chain.subnet(self.signer.config.netuid).await {
+            Ok(params) => params.last_epoch_block,
+            Err(e) => return self.failure(e.into(), None).await,
+        };
         if self.state.planned().is_some_and(|p| now_epoch > p.closed.summary.claim_epoch.end()) {
             self.state.park();
-            return Ok(());
+            return Outcome::NotDue;
         }
-        let Some(planned) = self.state.take_plan()? else { return Ok(()) };
+        let planned = match self.state.take_plan() {
+            Ok(Some(planned)) => planned,
+            Ok(None) => return Outcome::NotDue,
+            Err(illegal) => return Outcome::failed(illegal.into()),
+        };
         match self.send(&planned, commit_reveal).await {
-            Ok(commit) => {
-                self.state.mark_sent(planned, commit);
-                Ok(())
+            Ok(Sent::Row) => {
+                self.state.mark_sent(planned, None);
+                Outcome::Done
+            }
+            Ok(Sent::Commit(commit)) => {
+                self.state.mark_sent(planned, Some(commit));
+                Outcome::Done
+            }
+            Ok(Sent::Mismatch) => {
+                // The write landed, so the row is kept for its settlement (the chain says what
+                // was paid), but the send did not do what it was for: it failed.
+                self.state.mark_sent(planned, None);
+                Outcome::failed(SignerError::ReadBackMismatch)
             }
             Err(e) => {
                 self.state.keep_plan(planned);
-                if too_fast(&e) { Ok(()) } else { Err(e) }
+                if too_fast(&e) {
+                    Outcome::Waiting(Wait::RateLimit)
+                } else {
+                    self.failure(e, None).await
+                }
             }
         }
     }
 
-    /// Writes the burn row owed, if any, the way the chain takes it now. False while it is still
-    /// owed (the rate limit, or too late to commit): nothing else is sent before it.
-    pub(super) async fn write_owed_burn(
-        &mut self,
-        commit_reveal: bool,
-    ) -> Result<bool, SignerError> {
+    /// Writes the burn row owed, if any, the way the chain takes it now. It waits on the rate
+    /// limit, or when it is too late to commit: nothing else is sent before it.
+    pub(super) async fn write_owed_burn(&mut self, commit_reveal: bool) -> Step {
+        let Some(way) = self.state.burn_owed(commit_reveal) else { return Step::default() };
+        let outcome = match self.write_burn(way).await {
+            Ok(None) => {
+                self.state.burn_written();
+                Outcome::Done
+            }
+            Ok(Some(wait)) => Outcome::Waiting(wait),
+            Err(e) => self.failure(e, None).await,
+        };
+        Step { epoch: self.epoch, outcome }
+    }
+
+    /// The burn row on chain `way`, or what the write waits for.
+    async fn write_burn(&self, way: BurnWay) -> Result<Option<Wait>, SignerError> {
         let netuid = self.signer.config.netuid;
-        let Some(way) = self.state.burn_owed(commit_reveal) else { return Ok(true) };
         // The P8 checks of an owed burn see the chain as it is now, not as the tick began:
         // settling and closing may have taken minutes (Codex wave-1 pass 2).
         self.forget_graph();
@@ -91,12 +143,9 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             }
         };
         match (written, way) {
-            (Ok(()), _) => {
-                self.state.burn_written();
-                Ok(true)
-            }
-            (Err(ClientError::Refused(Refusal::TooFast)), _)
-            | (Err(ClientError::TooLateToCommit), BurnWay::Commit) => Ok(false),
+            (Ok(()), _) => Ok(None),
+            (Err(ClientError::Refused(Refusal::TooFast)), _) => Ok(Some(Wait::RateLimit)),
+            (Err(ClientError::TooLateToCommit), BurnWay::Commit) => Ok(Some(Wait::TooLateToCommit)),
             (Err(e), _) => Err(e.into()),
         }
     }
@@ -129,8 +178,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             ours: self.signer.hotkey,
             payees: &payees,
         };
-        let plan =
-            plan(&gate).map_err(|r| SignerError::Ledger(format!("burn row refused: {r}")))?;
+        let plan = plan(&gate).map_err(SignerError::BurnRefused)?;
         if let Plan::Burn { why, .. } = &plan {
             self.log
                 .log(now(), &EpochEvent::CheckFailed { epoch: summary.claim_epoch, check: why });
@@ -140,16 +188,16 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
 
     /// After a write of unknown outcome: whether our `LastUpdate` moved past `before`, and if so
     /// whether `Weights` hold `row`.
-    async fn what_landed(&self, us: Uid, before: Block, row: &WeightRow) -> Outcome {
+    async fn what_landed(&self, us: Uid, before: Block, row: &WeightRow) -> Wrote {
         let netuid = self.signer.config.netuid;
         let chain = &self.signer.chain;
         match chain.last_update(netuid, us).await {
-            Ok(now) if now == before => Outcome::Nothing,
+            Ok(now) if now == before => Wrote::Nothing,
             Ok(now) => match chain.weights_at(netuid, us, now).await {
-                Ok(stored) if read_back(row, &stored).is_ok() => Outcome::Row(now),
-                _ => Outcome::Unknown,
+                Ok(stored) if read_back(row, &stored).is_ok() => Wrote::Row(now),
+                _ => Wrote::Unknown,
             },
-            Err(_) => Outcome::Unknown,
+            Err(_) => Wrote::Unknown,
         }
     }
 
@@ -182,19 +230,14 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             mode,
             metagraph: &metagraph,
         };
-        check_before_submit(&burn, &context)
-            .map_err(|r| SignerError::Ledger(format!("burn row refused by the P8 checks: {r}")))?;
+        check_before_submit(&burn, &context).map_err(SignerError::BurnRefused)?;
         Ok(burn)
     }
 
-    async fn send(
-        &mut self,
-        planned: &Planned,
-        commit_reveal: bool,
-    ) -> Result<Option<Committed>, SignerError> {
+    async fn send(&mut self, planned: &Planned, commit_reveal: bool) -> Result<Sent, SignerError> {
         let plan = self.plan_now(planned).await?;
         if commit_reveal {
-            return Ok(Some(
+            return Ok(Sent::Commit(
                 commit_plan(&self.signer.chain, self.signer.config.netuid, &plan).await?,
             ));
         }
@@ -211,9 +254,9 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             // Anything else may have: the chain says what it holds now (release review P0: on
             // finney, assuming the worst owed a burn that took the rate limit from every retry).
             Err(e) => match self.what_landed(us, before, plan.row()).await {
-                Outcome::Nothing => return Err(e.into()),
-                Outcome::Row(block) => ReadBack::Matched(Landed { block }),
-                Outcome::Unknown => {
+                Wrote::Nothing => return Err(e.into()),
+                Wrote::Row(block) => ReadBack::Matched(Landed { block }),
+                Wrote::Unknown => {
                     self.state.owe_burn();
                     return Err(e.into());
                 }
@@ -227,13 +270,14 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
                 let event =
                     EpochEvent::WeightsSet { epoch, block: landed.block, payees, burn_weight };
                 self.log.log(now(), &event);
+                Ok(Sent::Row)
             }
             ReadBack::Mismatch(_) => {
                 self.log.log(now(), &EpochEvent::ReadBackMismatch { epoch });
                 self.log.log(now(), &EpochEvent::BurnRowRestored { epoch, why: "read_back" });
                 self.state.owe_burn();
+                Ok(Sent::Mismatch)
             }
         }
-        Ok(None)
     }
 }

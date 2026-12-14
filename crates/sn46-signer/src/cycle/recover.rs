@@ -12,6 +12,7 @@ use sn46_types::epoch::EpochSummary;
 use super::Primary;
 use super::audit::{Auditor, audited_ok};
 use super::close::close_epoch;
+use super::report::Step;
 use super::state::Audit;
 use crate::SignerError;
 
@@ -26,6 +27,20 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         }
         self.state.recovered(commit_reveal || !stands);
         Ok(())
+    }
+
+    /// The failed recovery's step, under the epoch it was about: the row taken up, else the
+    /// latest stored summary (the one a rebuild reads the chain for), else the chain's.
+    pub(super) async fn recovery_failed(&self, error: SignerError) -> Step {
+        let mut about = self.state.sent().map(|sent| sent.closed.summary.claim_epoch);
+        if about.is_none()
+            && let Ok(Some(latest)) = self.signer.source.latest_summary().await
+            && let Ok(summary) = EpochSummary::parse(&latest.bytes)
+        {
+            about = Some(summary.claim_epoch);
+        }
+        let outcome = self.failure(error, about.map(|epoch| epoch.end())).await;
+        Step { epoch: about.or(self.epoch), outcome }
     }
 
     /// Mode B, at a start: a summary closed at the boundary just passed whose row is not on chain
@@ -85,7 +100,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         let store = &self.signer.source;
         if let Some(latest) = store.latest_summary().await? {
             let summary = EpochSummary::parse(&latest.bytes)
-                .map_err(|_| SignerError::Ledger("a stored summary does not parse".into()))?;
+                .map_err(|_| SignerError::StoredSummaryUnreadable)?;
             if !summary.miners.is_empty() && store.payout_rows(latest.key).await?.is_empty() {
                 let price = PoolPrice::UnitsPerAlpha(summary.pool.units_per_alpha());
                 let closed = close_epoch(&self.signer, summary.claim_epoch, price).await?;

@@ -14,7 +14,8 @@ use sn46_types::units::Owed;
 
 use super::audit::Auditor;
 use super::close::Closed;
-use super::{Primary, now};
+use super::report::{Outcome, Step, Wait};
+use super::{Primary, SETTLE_LIMIT, bounded, now};
 use crate::submit::confirm_plan;
 use crate::{Signer, SignerError};
 
@@ -42,8 +43,7 @@ pub async fn settle_closed<C: ChainClient, S: EpochSource>(
     previous: Option<&Settlement>,
 ) -> Result<Settlement, SignerError> {
     let per_miner = credits(signer, closed, paid_at).await?;
-    let credited = Credited::new(closed.summary.pay_epoch, per_miner, AlphaRao::ZERO)
-        .map_err(|_| SignerError::Ledger("credits do not form a credit list".into()))?;
+    let credited = Credited::new(closed.summary.pay_epoch, per_miner, AlphaRao::ZERO)?;
     let idle = match previous.filter(|p| closed.summary.claim_epoch.follows(&p.epoch)) {
         // A settlement this process made has one line a hotkey; one that has not is no start.
         Some(settled) => Some(settled.idle_before().map_err(|_| SettleError::Previous)?),
@@ -73,19 +73,32 @@ pub async fn settle_closed<C: ChainClient, S: EpochSource>(
 impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
     /// Settles the row waiting for payment once the boundary that paid it has run. The row is
     /// kept until its payout lines are stored, so an error is retried at the next tick.
-    pub(super) async fn settle_due(&mut self) -> Result<(), SignerError> {
-        let Some(sent) = self.state.sent() else { return Ok(()) };
+    pub(super) async fn settle_due(&mut self) -> Step {
+        let Some(sent) = self.state.sent() else { return Step::default() };
+        let claim = sent.closed.summary.claim_epoch;
+        let outcome = match bounded(SETTLE_LIMIT, "settlement", self.settle_sent()).await {
+            Ok(true) => Outcome::Done,
+            Ok(false) => Outcome::Waiting(Wait::Payment),
+            // The paying boundary is looked for from the claim epoch's end on.
+            Err(e) => self.failure(e, Some(claim.end())).await,
+        };
+        Step { epoch: Some(claim), outcome }
+    }
+
+    /// Whether the sent row was settled: not while its paying boundary or its reveal is awaited.
+    async fn settle_sent(&mut self) -> Result<bool, SignerError> {
+        let Some(sent) = self.state.sent() else { return Ok(false) };
         let netuid = self.signer.config.netuid;
         let claim_end = sent.closed.summary.claim_epoch.end();
         let validator = self.signer.config.validator;
         let paying = paying_boundary(&self.signer.chain, netuid, claim_end, &validator).await?;
-        let Some(paid_at) = paying else { return Ok(()) };
+        let Some(paid_at) = paying else { return Ok(false) };
         let epoch = sent.closed.summary.claim_epoch;
         if let Some(commit) = &sent.commit
             && let Err(e) = confirm_plan(&self.signer.chain, netuid, &validator, commit).await
         {
             if e == ClientError::RevealPending {
-                return Ok(());
+                return Ok(false);
             }
             let detail = sn46_log::Detail::from_untrusted(&e.to_string());
             self.log.log(now(), &EpochEvent::NotLanded { epoch, detail });
@@ -95,7 +108,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
         self.log_settlement(epoch, &settlement);
         self.previous = Some(settlement);
         self.state.settled();
-        Ok(())
+        Ok(true)
     }
 
     fn log_settlement(&self, epoch: EpochId, settlement: &Settlement) {

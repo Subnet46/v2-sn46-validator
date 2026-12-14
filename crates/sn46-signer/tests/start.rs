@@ -77,5 +77,5 @@ fn a_lost_connection_counts_as_an_outage_wherever_the_read_failed() {
     assert!(SignerError::Chain(lost.clone()).is_outage());
     assert!(SignerError::Epoch(sn46_epoch::EpochError::Chain(lost)).is_outage());
     assert!(!SignerError::Chain(ClientError::NoNeuron).is_outage());
-    assert!(!SignerError::Ledger("down".into()).is_outage());
+    assert!(!SignerError::TimedOut { what: "settlement" }.is_outage());
 }
