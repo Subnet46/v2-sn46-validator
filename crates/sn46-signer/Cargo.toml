@@ -37,6 +37,8 @@ thiserror = "2"
 [dev-dependencies]
 # A fresh, migrated ledger database per Postgres test, filled as routers fill it.
 sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "aa978b9d035841879c86d23f72dba23b0b2d04ce" }
+# The epoch crate's Postgres side (`store`, `boundary`), for those tests only.
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750", features = ["postgres"] }
 # The live end-to-end test reads the subnet setup's state file.
 serde_json = "1"
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }
