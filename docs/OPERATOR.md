@@ -159,7 +159,7 @@ what. Fix it, then `sudo systemctl restart sn46-signer`. The usual ones:
 - `runtime spec N changed <item> ...`: a chain upgrade changed something the validator uses; update the validator (section 6) once a release for that runtime is out.
 
 Healthy means `systemctl is-active sn46-signer` answers `active` and the journal shows `weights
-set` once per epoch (360 blocks, about 72 minutes, on mainnet).
+set` once per epoch (1,801 blocks, about 6 hours, on mainnet).
 
 ## 6. Updating
 
