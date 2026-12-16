@@ -351,6 +351,13 @@ impl World<Http> {
     }
 }
 
+impl World<Http> {
+    /// The ledger itself, written past the endpoint (as the ledger's migration seeded it).
+    pub fn memory(&self) -> &MemLedger {
+        &self.ledger.mem.0
+    }
+}
+
 impl World<Pg> {
     /// The same on a fresh database; `None` (the test prints SKIPPED) without a test Postgres.
     pub async fn pg(test: &str) -> Option<Self> {

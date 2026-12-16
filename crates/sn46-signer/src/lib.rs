@@ -77,6 +77,10 @@ pub enum SignerError {
     AuditRefused(String),
     #[error("a summary for this epoch is already stored with another hash")]
     OtherSummaryStored,
+    /// A summary with no work hash (the ledger's migration seeded it unsettled) whose bytes this
+    /// signer's key did not sign, or that are not stored under their own hash: never settled.
+    #[error("a seeded summary is not signed by this signer's key")]
+    SeededSummaryNotOurs,
     #[error("settle: {0}")]
     Settle(#[from] sn46_payout::summary::SettleError),
     #[error("price: {0}")]

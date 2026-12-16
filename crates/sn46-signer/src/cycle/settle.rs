@@ -63,7 +63,7 @@ pub async fn settle_closed<C: ChainClient, S: EpochSource>(
 ) -> Result<Settlement, SignerError> {
     let per_miner = credits(signer, closed, paid_at).await?;
     let credited = Credited::new(closed.summary.pay_epoch, per_miner, AlphaRao::ZERO)?;
-    let idle = closed.facts.earlier.as_ref().map(Earlier::idle_before).transpose()?;
+    let idle = closed.earlier.as_ref().map(Earlier::idle_before).transpose()?;
     let settlement = settle_epoch(&closed.summary, &closed.standings, &credited, idle.as_ref())?;
     let rows: Vec<PayoutRow> = closed
         .summary

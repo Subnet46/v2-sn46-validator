@@ -3,8 +3,8 @@
 //! stored.
 
 use sn46_chain::ChainClient;
-use sn46_epoch::close::{CloseFacts, Closing, gather, stored_price};
-use sn46_epoch::source::{EpochSource, StoredSummary};
+use sn46_epoch::close::{Closing, gather, stored_price};
+use sn46_epoch::source::{Earlier, EpochSource, StoredSummary};
 use sn46_epoch::view::PoolPrice;
 use sn46_epoch::{EpochError, epoch_between, key_of};
 use sn46_hop::signed::{sign_summary, summary_hash};
@@ -20,11 +20,12 @@ use super::state::{Audit, Planned};
 use super::{CLOSE_LIMIT, Primary, bounded, now};
 use crate::{Signer, SignerError};
 
-/// One closed epoch: its summary as stored, the row it gives and the standings the settlement
-/// needs.
+/// One closed epoch: the summary it followed (whose settlement gave it its balances and gives
+/// its own settlement the idle counts), its summary as stored, the row it gives and the
+/// standings the settlement needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Closed {
-    pub facts: CloseFacts,
+    pub earlier: Option<Earlier>,
     pub summary: EpochSummary,
     pub stored: StoredSummary,
     pub row: WeightRow,
@@ -64,7 +65,8 @@ pub async fn close_epoch<C: ChainClient, S: EpochSource>(
         return Err(SignerError::OtherSummaryStored);
     }
     debug_assert_eq!(built.standings.len(), built.summary.miners.len());
-    Ok(Closed { facts, summary: built.summary, stored, row: built.row, standings: built.standings })
+    let (summary, row, standings) = (built.summary, built.row, built.standings);
+    Ok(Closed { earlier: facts.earlier, summary, stored, row, standings })
 }
 
 /// A close that did not store its summary: what it waits for, or its failure.
@@ -155,7 +157,7 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
                 epoch: claim,
                 miners: u32::try_from(closed.summary.miners.len()).unwrap_or(u32::MAX),
                 total_claim: total,
-                pool_units: closed.facts.view.pool.value().get(),
+                pool_units: closed.summary.pool.value().get(),
             },
         );
         let key = key_of(&claim)?;

@@ -1,9 +1,10 @@
 //! The primary signer's close cycle, one `tick` every few seconds:
 //!
-//! 1. after a start, recover ([`recover`]): a stored summary not yet settled is rebuilt and waits
-//!    for its settlement. Mode B keeps its row when the chain shows we set it in the epoch that
-//!    pays it, mode A its commit when the ledger's journal shows it landed in that epoch; anything
-//!    else owes the burn row first;
+//! 1. after a start, recover ([`recover`]): a stored summary not yet settled is rebuilt (one the
+//!    ledger's migration seeded, from before work sets, is read from its bytes) and waits for its
+//!    settlement. Mode B keeps its row when the chain shows we set it in the epoch that pays it,
+//!    mode A its commit when the ledger's journal shows it landed in that epoch; anything else owes
+//!    the burn row first;
 //! 2. a row waiting for its payment is settled at the boundary that actually paid it, against what
 //!    the chain credited there ([`settle`]); it is kept until its payout lines are stored;
 //! 3. at a boundary, close the epoch that ended ([`close`]), have it audited ([`audit`]), and keep

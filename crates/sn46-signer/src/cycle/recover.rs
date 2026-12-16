@@ -6,14 +6,16 @@
 
 use sn46_chain::{ChainClient, ClientError, Committed, Landed, blocks_to_boundary, confirm_reveal};
 use sn46_epoch::key_of;
-use sn46_epoch::source::{Commit, EpochSource};
+use sn46_epoch::source::{Commit, EpochSource, StoredSummary};
+use sn46_hop::crypto::ed25519_valid;
+use sn46_hop::signed::{open_summary, summary_hash};
 use sn46_payout::submit::read_back;
-use sn46_types::epoch::EpochSummary;
+use sn46_types::epoch::{EpochSummary, WeightRow};
 use sn46_types::ids::{Block, Uid};
 
 use super::Primary;
-use super::audit::{Auditor, audited_ok};
-use super::close::close_epoch;
+use super::audit::{Auditor, audited_ok, refusal};
+use super::close::{Closed, close_epoch};
 use super::report::{Step, Unsent};
 use super::state::{Audit, Parked};
 use crate::SignerError;
@@ -305,15 +307,53 @@ impl<C: ChainClient, S: EpochSource, A: Auditor> Primary<C, S, A> {
             let summary = EpochSummary::parse(&latest.bytes)
                 .map_err(|_| SignerError::StoredSummaryUnreadable)?;
             if !summary.miners.is_empty() && store.payout_rows(latest.key).await?.is_empty() {
-                // Rebuilt at the stored summary's own price: no quote is asked for.
-                let unasked = async || Err(SignerError::StoredSummaryUnreadable);
-                let closed = close_epoch(&self.signer, summary.claim_epoch, unasked).await?;
-                if closed.stored.hash != latest.hash {
-                    return Err(SignerError::OtherSummaryStored);
-                }
+                let closed = if summary.work.is_none() {
+                    self.seeded(latest, summary).await?
+                } else {
+                    // Rebuilt at the stored summary's own price: no quote is asked for.
+                    let unasked = async || Err(SignerError::StoredSummaryUnreadable);
+                    let closed = close_epoch(&self.signer, summary.claim_epoch, unasked).await?;
+                    if closed.stored.hash != latest.hash {
+                        return Err(SignerError::OtherSummaryStored);
+                    }
+                    closed
+                };
                 self.state.adopt(closed)?;
             }
         }
         Ok(())
+    }
+
+    /// A summary with no work hash: signed before work sets were recorded, by the signer of
+    /// before, and seeded unsettled by the ledger's migration (the old signer settles one epoch
+    /// and closes the next in one tick, so it never stops with its latest settled). Its work is
+    /// in no work set, so through the endpoint it cannot be rebuilt: it is settled from its
+    /// stored bytes, which must be ours (signed with this signer's key, under their hash) and
+    /// audited ok by our auditor, as they were before its row was sent. Nothing audits it again.
+    /// Its standings and its row are its lines'; its start, the summary it names, gives the idle
+    /// counts.
+    async fn seeded(
+        &self,
+        latest: StoredSummary,
+        summary: EpochSummary,
+    ) -> Result<Closed, SignerError> {
+        let signature = <[u8; 64]>::try_from(latest.signature.as_slice())
+            .map_err(|_| SignerError::SeededSummaryNotOurs)?;
+        let ours = self.signer.key.public_key();
+        let opened = open_summary(&ours, &latest.bytes, &signature, ed25519_valid);
+        if opened.as_ref() != Some(&summary) || summary_hash(&summary) != latest.hash {
+            return Err(SignerError::SeededSummaryNotOurs);
+        }
+        let source = &self.signer.source;
+        if let Some(why) = refusal(source, &self.signer.auditor, latest.key, &latest.hash).await? {
+            return Err(SignerError::AuditRefused(why));
+        }
+        let earlier = source.start(latest.key).await?;
+        let weights = summary.miners.iter().map(|line| (line.uid, line.weight)).collect();
+        let burn = (summary.burn_uid, summary.burn_weight);
+        let row = WeightRow::for_mode(summary.mode, weights, burn)
+            .map_err(|_| SignerError::StoredSummaryUnreadable)?;
+        let standings = summary.miners.iter().map(|line| line.standing).collect();
+        Ok(Closed { earlier, summary, stored: latest, row, standings })
     }
 }

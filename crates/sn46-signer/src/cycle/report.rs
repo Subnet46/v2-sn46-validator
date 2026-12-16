@@ -201,9 +201,9 @@ impl Failure {
             SignerError::Epoch(_) => Why::LedgerData,
             SignerError::TimedOut { .. } => Why::TimedOut,
             SignerError::EmptyEpoch => Why::EmptyEpoch,
-            SignerError::StoredSummaryUnreadable | SignerError::OtherSummaryStored => {
-                Why::StoredSummary
-            }
+            SignerError::StoredSummaryUnreadable
+            | SignerError::OtherSummaryStored
+            | SignerError::SeededSummaryNotOurs => Why::StoredSummary,
             SignerError::BurnRefused(_) => Why::BurnRefused,
             SignerError::Credits(_) => Why::Credits,
             SignerError::Summary(_) => Why::Summary,
