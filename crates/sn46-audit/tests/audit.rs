@@ -244,9 +244,9 @@ async fn the_pool_is_valued_at_the_moving_price_and_the_auditor_checks_it_agains
     };
     assert_eq!(audit(Some(common::TAO_CENTS)).await.unwrap(), Outcome::Ok { lines: 1 });
     // A quote twice the signer's, or none at all: the price is not checked, the audit fails.
-    for cents in [Some(common::TAO_CENTS * 2), None] {
+    for (cents, word) in [(Some(common::TAO_CENTS * 2), "price"), (None, "no_quote")] {
         let outcome = audit(cents).await.unwrap();
-        assert!(matches!(outcome, Outcome::Fail { why: "price", .. }), "{cents:?}: {outcome:?}");
+        assert!(matches!(outcome, Outcome::Fail { why, .. } if why == word), "{outcome:?}");
     }
     db.finish().await;
 }

@@ -154,8 +154,9 @@ async fn price_mismatch<C: ChainClient>(
     summary: &EpochSummary,
     tao_usd_cents: Option<u64>,
 ) -> Result<Option<Outcome>, AuditError> {
+    // Its own word: the operator's log has only `why`, and a missing quote is not a wrong price.
     let Some(cents) = tao_usd_cents else {
-        return Ok(Some(Outcome::fail("price", "the auditor got no TAO/USD quote")));
+        return Ok(Some(Outcome::fail("no_quote", "the auditor got no TAO/USD quote")));
     };
     let moving = chain
         .moving_price_at(config.netuid, summary.claim_epoch.end())
