@@ -3,10 +3,10 @@
 //! writes anything to the chain.
 
 use sn46_chain::{ChainClient, ClientError};
-use sn46_epoch::view::payout_metagraph;
-use sn46_payout::submit::{SubmitContext, SubmitRefusal, check_before_submit};
-use sn46_types::epoch::WeightRow;
+use sn46_payout::submit::SubmitRefusal;
 use sn46_types::ids::{Hotkey, Netuid, Uid};
+
+use crate::burn::{BurnRefused, checked_row};
 
 /// Why a process refuses to start. Every one but `Chain` is the operator's to fix.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -78,16 +78,10 @@ pub async fn check_burn_uid<C: ChainClient>(
 ) -> Result<(), StartError> {
     let mode = chain.subnet(netuid).await.map_err(StartError::Chain)?.mode;
     let graph = chain.metagraph(netuid).await.map_err(StartError::Chain)?;
-    let submitter = graph.uid_of(ours).ok_or(StartError::Chain(ClientError::NoNeuron))?;
-    let metagraph = payout_metagraph(&graph)
-        .map_err(|_| StartError::Chain(ClientError::Decode("metagraph")))?;
-    let context = SubmitContext {
-        submitter,
-        submitter_is_owner_hotkey: graph.is_owner_hotkey(ours),
-        mode,
-        metagraph: &metagraph,
-    };
-    let burn = WeightRow::all_burn(mode, burn_uid);
-    check_before_submit(&burn, &context)
-        .map_err(|why| StartError::BurnUid { uid: burn_uid.get(), why })
+    match checked_row(mode, burn_uid, &graph, ours) {
+        Ok(_) => Ok(()),
+        Err(BurnRefused::Check(why)) => Err(StartError::BurnUid { uid: burn_uid.get(), why }),
+        Err(BurnRefused::NotRegistered) => Err(StartError::Chain(ClientError::NoNeuron)),
+        Err(BurnRefused::Metagraph(_)) => Err(StartError::Chain(ClientError::Decode("metagraph"))),
+    }
 }

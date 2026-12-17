@@ -11,13 +11,13 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 mkdir "$stage/$pkg"
-cp "$bin_dir/sn46-signer" "$bin_dir/sn46-audit" README.md "$stage/$pkg/"
+cp "$bin_dir/sn46-signer" "$bin_dir/sn46-audit" "$bin_dir/sn46-updater" README.md "$stage/$pkg/"
 cp -R docs "$stage/$pkg/docs"
 cp -R deploy "$stage/$pkg/deploy"
 printf '%s\n' "$version" >"$stage/$pkg/VERSION"
 find "$stage/$pkg" -type f -exec chmod 644 {} +
 find "$stage/$pkg" -type d -exec chmod 755 {} +
-chmod 755 "$stage/$pkg/sn46-signer" "$stage/$pkg/sn46-audit"
+chmod 755 "$stage/$pkg/sn46-signer" "$stage/$pkg/sn46-audit" "$stage/$pkg/sn46-updater"
 
 mtime=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 mkdir -p "$out"

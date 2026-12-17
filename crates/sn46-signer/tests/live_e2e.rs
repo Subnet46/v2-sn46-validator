@@ -19,11 +19,12 @@ use sn46_chain::ChainChecks;
 use sn46_chain::ChainClient;
 use sn46_chain::live::LiveChain;
 use sn46_epoch::close::EpochConfig;
-use sn46_epoch::store::Store;
+use sn46_epoch::source::{EpochSource, StoredSummary};
+use sn46_epoch::store::PgSource;
 use sn46_log::Level;
 use sn46_log::sink::Logger;
-use sn46_signer::audit::Auditor;
-use sn46_signer::primary::{Faults, Primary};
+use sn46_signer::cycle::audit::Auditor;
+use sn46_signer::cycle::{Faults, Primary};
 use sn46_signer::{Signer, SignerError};
 use sn46_types::ids::{
     AttemptNo, CustomerId, Hotkey, KeyId, Model, Netuid, Network, Payee, Provider, RateVersion,
@@ -90,7 +91,7 @@ impl Env {
 }
 
 struct InProcess {
-    store: Store,
+    store: PgSource,
     chain: LiveChain,
     config: EpochConfig,
 }
@@ -106,7 +107,10 @@ impl Auditor for InProcess {
             outcome = Outcome::Fail { why: "forced", detail: "forced".into() };
         }
         let hash = self.store.summary_at(key).await.unwrap().unwrap().hash;
-        record_verdict(&self.store, &auditor_key(), Subject { key, hash }, &outcome, 1)
+        // Each audit is later than the one before: a verdict replaces only an older one.
+        static AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let at_ms = AT_MS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_verdict(&self.store, &auditor_key(), Subject { key, hash }, &outcome, at_ms)
             .await
             .unwrap();
         Ok(())
@@ -162,15 +166,31 @@ fn record(request: u128, owed: u64, uid: Uid, hotkey: Hotkey) -> SettlementRecor
     .unwrap()
 }
 
+type Live = Primary<LiveChain, PgSource, InProcess>;
+
+/// One tick, control's boundary job before it: the watermark of the epoch that last ended.
+async fn tick(p: &mut Live, db: &TestDb) -> Result<(), SignerError> {
+    let end = p.signer.chain.subnet(p.signer.config.netuid).await?.last_epoch_block;
+    db.boundary(i64::try_from(end.get()).unwrap()).await;
+    let report = p.tick().await;
+    report.failures().next().map_or(Ok(()), |(_, _, failure)| Err(failure.error.clone()))
+}
+
+/// The summary `summary` was built on.
+async fn before(p: &Live, summary: &StoredSummary) -> Option<StoredSummary> {
+    let previous = summary.previous?;
+    p.signer.source.summary_at(previous.key).await.unwrap()
+}
+
 /// Ticks until `boundaries` more epoch boundaries have passed (bounded by `limit`).
-async fn run_epochs(p: &mut Primary<LiveChain, InProcess>, boundaries: u32, limit: Duration) {
+async fn run_epochs(p: &mut Live, db: &TestDb, boundaries: u32, limit: Duration) {
     let netuid = p.signer.config.netuid;
     let start = Instant::now();
     let mut seen = p.signer.chain.subnet(netuid).await.unwrap().last_epoch_block;
     let mut passed = 0;
     while passed < boundaries {
         assert!(start.elapsed() < limit, "the chain did not reach {boundaries} boundaries in time");
-        if let Err(e) = p.tick().await {
+        if let Err(e) = tick(p, db).await {
             eprintln!("tick: {e}");
         }
         let now = p.signer.chain.subnet(netuid).await.unwrap().last_epoch_block;
@@ -184,13 +204,14 @@ async fn run_epochs(p: &mut Primary<LiveChain, InProcess>, boundaries: u32, limi
 
 /// Ticks until `done` or `limit`; whether `done` was reached.
 async fn tick_until(
-    p: &mut Primary<LiveChain, InProcess>,
+    p: &mut Live,
+    db: &TestDb,
     limit: Duration,
-    done: impl Fn(&Primary<LiveChain, InProcess>) -> bool,
+    done: impl Fn(&Live) -> bool,
 ) -> bool {
     let start = Instant::now();
     while !done(p) && start.elapsed() < limit {
-        if let Err(e) = p.tick().await {
+        if let Err(e) = tick(p, db).await {
             eprintln!("tick: {e}");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -213,13 +234,12 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
     let epoch = Duration::from_secs(tempo.saturating_mul(13));
     let scale = claim_scale(&chain, &e).await;
     let auditor = InProcess {
-        store: db.audit_store.clone(),
+        store: db.store.source(e.hotkey("validator")),
         chain: LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap(),
         config: e.config(),
     };
     let signer = Signer {
-        ledger: db.val_ledger.clone(),
-        store: db.store.clone(),
+        source: db.store.source(e.hotkey("validator")),
         chain,
         config: e.config(),
         key: signer_key(),
@@ -228,16 +248,16 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
     };
     let (log, _w) = Logger::start(std::io::stdout(), Level::Info, 1_000).unwrap();
     let mut p = Primary::new(signer, auditor, Faults::default(), common::quote(), log);
-    p.tick().await.unwrap();
+    tick(&mut p, &db).await.unwrap();
     let (m1, m1_hot) = (e.uid("m1"), e.hotkey("m1"));
     let batch: Vec<_> = (0..3u64)
         .map(|i| (Seq::new(i + 1), record(u128::from(i) + 1, 1_000 * scale, m1, m1_hot)))
         .collect();
     db.ledger.settle_batch(&batch, UnixMillis::new(common::NOW)).await.unwrap();
     // Boundary 1 closes the work; boundary 2 pays it and settles.
-    run_epochs(&mut p, 2, epoch * 3).await;
+    run_epochs(&mut p, &db, 2, epoch * 3).await;
     // The boundary that pays is seen by the loop above, maybe before a tick acted on it.
-    let paid = tick_until(&mut p, epoch * 2, |p| p.last_settlement().is_some()).await;
+    let paid = tick_until(&mut p, &db, epoch * 2, |p| p.last_settlement().is_some()).await;
     assert!(paid, "the paid epoch was settled");
     let settled = p.last_settlement().expect("the paid epoch was settled");
     let line = settled.lines.iter().find(|l| l.hotkey == m1_hot).expect("the miner's line");
@@ -252,7 +272,7 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
         )
         .await
         .unwrap();
-    run_epochs(&mut p, 2, epoch * 3).await;
+    run_epochs(&mut p, &db, 2, epoch * 3).await;
     let ours =
         p.signer.chain.metagraph(e.netuid()).await.unwrap().uid_of(&e.hotkey("validator")).unwrap();
     let stored = p.signer.chain.weights(e.netuid(), ours).await.unwrap();
@@ -262,16 +282,15 @@ async fn work_is_paid_by_the_next_epochs_row_and_a_forced_audit_failure_burns() 
 }
 
 /// The signer, its in-process auditor and a primary over `e`'s chain and `db`.
-async fn primary_for(e: &Env, db: &TestDb) -> Primary<LiveChain, InProcess> {
+async fn primary_for(e: &Env, db: &TestDb) -> Live {
     let chain = LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap();
     let auditor = InProcess {
-        store: db.audit_store.clone(),
+        store: db.store.source(e.hotkey("validator")),
         chain: LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap(),
         config: e.config(),
     };
     let signer = Signer {
-        ledger: db.val_ledger.clone(),
-        store: db.store.clone(),
+        source: db.store.source(e.hotkey("validator")),
         chain,
         config: e.config(),
         key: signer_key(),
@@ -283,15 +302,11 @@ async fn primary_for(e: &Env, db: &TestDb) -> Primary<LiveChain, InProcess> {
 }
 
 /// What the paying epoch did, read back from the chain and printed as one evidence line.
-async fn evidence(
-    p: &Primary<LiveChain, InProcess>,
-    e: &Env,
-    key: i64,
-) -> (Vec<(Hotkey, u64)>, Vec<(Hotkey, u64, u64)>) {
+async fn evidence(p: &Live, e: &Env, key: i64) -> (Vec<(Hotkey, u64)>, Vec<(Hotkey, u64, u64)>) {
     let chain = &p.signer.chain;
     let netuid = e.netuid();
     let validator = e.hotkey("validator");
-    let stored = p.signer.store.summary_at(key).await.unwrap().unwrap();
+    let stored = p.signer.source.summary_at(key).await.unwrap().unwrap();
     let summary = sn46_types::epoch::EpochSummary::parse(&stored.bytes).unwrap();
     let paid_at =
         sn46_epoch::view::paying_boundary(chain, netuid, summary.claim_epoch.end(), &validator)
@@ -303,7 +318,7 @@ async fn evidence(
     let pool: u64 = emitted.iter().sum();
     let row = chain.weights_at(netuid, e.uid("validator"), before).await.unwrap();
     let shares = sn46_payout::credit::row_shares(pool, &row);
-    let rows = p.signer.store.payout_rows(key).await.unwrap();
+    let rows = p.signer.source.payout_rows(key).await.unwrap();
     let credits =
         sn46_epoch::view::credits_at(chain, netuid, &validator, &summary, paid_at).await.unwrap();
     let mut alpha = Vec::new();
@@ -353,8 +368,8 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     let epoch = Duration::from_secs(tempo.saturating_mul(13));
     let mut p = primary_for(&e, &db).await;
     let scale = claim_scale(&p.signer.chain, &e).await;
-    p.tick().await.unwrap();
-    let start = p.signer.store.summary_before(i64::MAX).await.unwrap().map_or(i64::MIN, |s| s.key);
+    tick(&mut p, &db).await.unwrap();
+    let start = p.signer.source.latest_summary().await.unwrap().map_or(i64::MIN, |s| s.key);
     let ours = e.uid("validator");
     let burn = vec![(ours, 65_535)];
     assert_eq!(p.signer.chain.weights(e.netuid(), ours).await.unwrap(), burn, "self-burn landed");
@@ -367,29 +382,30 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
         ));
     }
     db.ledger.settle_batch(&batch, UnixMillis::new(common::NOW)).await.unwrap();
-    run_epochs(&mut p, 2, epoch * 3).await;
+    run_epochs(&mut p, &db, 2, epoch * 3).await;
     // The epoch that closed the work: the first summary after the start (later ones may follow
     // before this look, with only dust left).
-    let mut key = p.signer.store.summary_before(i64::MAX).await.unwrap().unwrap().key;
-    while let Some(earlier) = p.signer.store.summary_before(key).await.unwrap() {
+    let mut work = p.signer.source.latest_summary().await.unwrap().unwrap();
+    while let Some(earlier) = before(&p, &work).await {
         if earlier.key <= start {
             break;
         }
-        key = earlier.key;
+        work = earlier;
     }
+    let key = work.key;
     let limit = Instant::now();
-    while !p.signer.store.settled(key).await.unwrap() {
+    while p.signer.source.payout_rows(key).await.unwrap().is_empty() {
         assert!(limit.elapsed() < epoch * 2, "the work's epoch was not settled");
-        if let Err(e) = p.tick().await {
+        if let Err(e) = tick(&mut p, &db).await {
             eprintln!("tick: {e}");
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     let (credits, alpha) = evidence(&p, &e, key).await;
-    let rows = p.signer.store.payout_rows(key).await.unwrap();
+    let rows = p.signer.source.payout_rows(key).await.unwrap();
     let settled_key = key;
     // Credited at the price the summary was signed with: the moving price times the quote.
-    let summary = p.signer.store.summary_at(key).await.unwrap().unwrap();
+    let summary = p.signer.source.summary_at(key).await.unwrap().unwrap();
     let price = sn46_types::epoch::EpochSummary::parse(&summary.bytes).unwrap().pool;
     for (hotkey, rao) in &credits {
         let (_, row) = rows.iter().find(|(_, r)| r.hotkey == *hotkey).unwrap();
@@ -409,15 +425,15 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
         )
         .await
         .unwrap();
-    run_epochs(&mut p, 1, epoch * 2).await;
+    run_epochs(&mut p, &db, 1, epoch * 2).await;
     // Every close after the paid epoch, the first of which checked its payout lines, is ok.
-    let mut next = p.signer.store.summary_before(i64::MAX).await.unwrap().unwrap();
+    let mut next = p.signer.source.latest_summary().await.unwrap().unwrap();
     assert!(next.key > settled_key, "a later epoch was closed");
     while next.key > settled_key {
-        let verdict = p.signer.store.verdict(next.key, &next.hash).await.unwrap().unwrap();
+        let verdict = p.signer.source.verdict(next.key, &next.hash).await.unwrap().unwrap();
         println!("VERDICT key {} ok {} reason {:?}", next.key, verdict.ok, verdict.reason);
         assert!(verdict.ok, "the audit of a close after the paid epoch is ok");
-        next = p.signer.store.summary_before(next.key).await.unwrap().unwrap();
+        next = before(&p, &next).await.unwrap();
     }
     // The watchdog: with the primary silent, it burns on our own UID near the end of an epoch.
     let dog = LiveChain::connect_with(&e.url, e.pair("validator"), e.checks()).await.unwrap();
@@ -426,7 +442,7 @@ async fn credits_are_the_row_share_and_the_owner_hotkey_burns_on_itself() {
     let burned = loop {
         assert!(start.elapsed() < epoch * 4, "the watchdog never burned");
         let looked = sn46_signer::watchdog::watch(&dog, e.netuid(), ours, &validator);
-        if let Ok(sn46_signer::watchdog::Watch::Burned { head }) = looked.await {
+        if let Ok(sn46_signer::watchdog::Watch::Burned { head, .. }) = looked.await {
             break head;
         }
         tokio::time::sleep(Duration::from_secs(6)).await;

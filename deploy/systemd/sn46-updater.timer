@@ -1,0 +1,12 @@
+# Starts sn46-updater.service two minutes after boot, then a minute after each round ends.
+# `systemctl enable --now sn46-updater.timer` once /opt/sn46/validator/updater/current exists.
+[Unit]
+Description=SN46 validator updater, every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

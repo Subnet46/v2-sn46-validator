@@ -1,0 +1,39 @@
+[package]
+name = "sn46-endpoint"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "The ledger endpoint's client (ADR 0026): the signer and the auditor read and write the ledger through control over HTTPS, every request signed by their own key bound to the validator hotkey."
+
+[lints]
+workspace = true
+
+[dependencies]
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
+# Request signatures and hex (ed25519 on aws-lc-rs, ADR 0020).
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
+# The source trait it implements and the endpoint's wire.
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750" }
+# HTTPS to control: the client stack of the TAO quote (aws-lc-rs, webpki roots); plain http for a
+# test control.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+webpki-roots = "1"
+http-body-util = "0.1"
+bytes = "1"
+# The binding's JSON body.
+serde_json = "1"
+# Each call's deadline and the pause before its one retry.
+tokio = { version = "1", features = ["time"] }
+# Module-owned error types (STYLE.md).
+thiserror = "2"
+
+[dev-dependencies]
+# The test server: control's side of the wire over the memory ledger.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+hyper = { version = "1", features = ["server", "http1"] }
+serde = { version = "1", features = ["derive"] }
+# The hotkey's sr25519 signature over a binding, made and checked as control checks it.
+subxt-signer = { version = "0.51", features = ["sr25519"] }

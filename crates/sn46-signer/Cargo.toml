@@ -18,17 +18,17 @@ path = "src/main.rs"
 dev = ["sn46-audit/dev"]
 
 [dependencies]
-sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
-sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
+sn46-types = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
+sn46-log = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
 # Summary hashing and signing (ed25519 on aws-lc-rs, ADR 0020).
-sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "642184435e48635d69414a83c11fd4ff9a186f50" }
-sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "e1f3e0115690c6bfb499dab8bb8feda8c2197acc" }
-sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "ed16a906fee5308047593f1c83108680232f8d60" }
-sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "d7d206822df6820417716ec45996feff46f0fec2" }
+sn46-hop = { git = "ssh://git@github.com/Subnet46/v2-sn46-shared.git", rev = "ca82d5ceed2a11a6d29446b9f2b4f05a82c9e238" }
+sn46-payout = { git = "ssh://git@github.com/Subnet46/v2-sn46-payout.git", rev = "8181eb04a36153c302c4a20fd8b47a7da58cde58" }
+sn46-chain = { git = "ssh://git@github.com/Subnet46/v2-sn46-chain.git", rev = "bc002a756d46f11fef88d85754bb01576a360c99" }
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750" }
+# The ledger as control's endpoint serves it (ADR 0026): no database login in the validator.
+sn46-endpoint = { path = "../sn46-endpoint" }
 # The auditor's verdict check (`verdict_is_ok`): the signer runs the auditor as its own process.
 sn46-audit = { path = "../sn46-audit" }
-# The ledger's epoch watermark (the advisory lock, C2).
-sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "ca1a52f74fdd90ac5b5cf6a2f1e245d88a440452" }
 # The validator hotkey (sr25519, ADR 0020 allows it in the validator only).
 subxt-signer = { version = "0.51", features = ["sr25519"] }
 # The runtime, the auditor child process and its deadline, and the poll timer.
@@ -37,6 +37,19 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ti
 thiserror = "2"
 
 [dev-dependencies]
+# Its report parser: the report the signer writes is the one the updater reads.
+sn46-updater = { path = "../sn46-updater" }
+# Control's side of the ledger endpoint in process (sn46-endpoint's tests/server).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+# A fresh, migrated ledger database per Postgres test, filled as routers fill it: the contract
+# tests of the source control serves the endpoint from. The binary holds no database client.
+sn46-ledger = { git = "ssh://git@github.com/Subnet46/v2-sn46-ledger.git", rev = "aa978b9d035841879c86d23f72dba23b0b2d04ce" }
+# The epoch crate's Postgres side (`store`, `boundary`), for those tests only.
+sn46-epoch = { git = "ssh://git@github.com/Subnet46/v2-sn46-epoch.git", rev = "b28a6f18c1829bf0f6b60e4e827da8a48b4e9750", features = ["postgres"] }
 # The live end-to-end test reads the subnet setup's state file.
 serde_json = "1"
 diesel = { version = "2.4", default-features = false, features = ["postgres_backend"] }

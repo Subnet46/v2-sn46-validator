@@ -1,7 +1,9 @@
 # /etc/sn46/signer.toml: the primary signer's deployment file (`sn46-signer <file> --role primary`).
 # The watchdog reads a copy of it as /etc/sn46/watchdog.toml, on its own machine (it reads no
-# database, but the fields are the same). Keys live in their own files, readable by `sn46` only.
-ledger_url = "postgres://sn46_validator@<ledger host>:5432/sn46"
+# ledger, but the fields are the same). Keys live in their own files, readable by `sn46` only.
+# The ledger endpoint: read and written over HTTPS with requests signed by key_file's key, which
+# the signer binds to the hotkey at every start. There is no database login to ask us for.
+ledger_url = "https://control.instantnetwork.ai"
 chain_url = "wss://entrypoint-finney.opentensor.ai:443"
 # Reads older than ~128 blocks (a restart, a late settlement): the entrypoint prunes after ~256.
 archive_url = "wss://archive.chain.opentensor.ai:443"
@@ -15,7 +17,7 @@ burn_uid = 238                       # the subnet owner hotkey's UID: on SN46 ou
 validator_hotkey = "<ss58 of the validator hotkey>"
 signer_public_key = "<64 hex: ed25519 key that signs summaries>"
 auditor_public_key = "<64 hex: ed25519 key that signs verdicts>"
-key_file = "/etc/sn46/signer.key"          # this process's ed25519 seed, 64 hex
+key_file = "/etc/sn46/signer.key"          # the seed of signer_public_key, 64 hex
 hotkey_uri_file = "/etc/sn46/hotkey.uri"   # the validator hotkey's secret URI
 audit_bin = "/usr/local/bin/sn46-audit"     # the auditor the signer runs
 audit_config = "/etc/sn46/audit.toml"       # the auditor's own deployment file

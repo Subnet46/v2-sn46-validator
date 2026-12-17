@@ -1,0 +1,28 @@
+# The validator's updater (ADR 0024): one round, started by sn46-updater.timer every minute. Runs
+# as root: it writes /opt/sn46/validator, restarts the signer units and runs each new version's
+# `--check` as `sn46` through systemd-run (outside this sandbox). It never reads a key: the key
+# files are hidden from it. A failed run (its own config or state unusable) starts the fallback,
+# which points updater/current back at updater/previous.
+[Unit]
+Description=SN46 validator updater (one round)
+Wants=network-online.target
+After=network-online.target
+OnFailure=sn46-updater-fallback.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sn46/validator/updater/current/sn46-updater
+# Three downloads of up to 300 s each and the preflights fit. A round stopped for time starts
+# the fallback, which then leaves the updater as it is (it restores only after a crash or a
+# non-zero exit: MONITOR_SERVICE_RESULT).
+TimeoutStartSec=1800
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sn46/validator /var/lib/sn46-updater
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/etc/sn46/signer.key -/etc/sn46/auditor.key -/etc/sn46/hotkey.uri
+StateDirectory=sn46-updater
+StateDirectoryMode=0700

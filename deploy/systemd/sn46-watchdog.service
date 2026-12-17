@@ -12,7 +12,8 @@ ExecStart=@BINDIR@/sn46-signer /etc/sn46/watchdog.toml --role watchdog
 Restart=always
 RestartSec=5
 # 2: bad arguments, 78: a config, key or hotkey to fix (the journal says which); a restart
-# cannot help, so the unit stops until `systemctl restart` after the fix.
+# cannot help, so the unit stops until `systemctl restart` after the fix. 75: a tick ran past
+# 20 minutes; restarted like any other exit.
 RestartPreventExitStatus=2 78
 NoNewPrivileges=true
 ProtectSystem=strict
@@ -21,6 +22,13 @@ PrivateTmp=true
 # /var/lib/sn46, owned by sn46: the one place the process may write (the system is read-only).
 StateDirectory=sn46
 StateDirectoryMode=0700
+# /run/sn46-watchdog: the report and the round lock the updater reads; cleared at every stop
+# and every boot, made again at every start.
+RuntimeDirectory=sn46-watchdog
+# Kept over a restart (gone at a stop): a process started after a tick overrun reads the count
+# of them from the report the one before left.
+RuntimeDirectoryPreserve=restart
+RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target

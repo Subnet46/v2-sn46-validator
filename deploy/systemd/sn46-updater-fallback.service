@@ -1,0 +1,18 @@
+# Started when sn46-updater.service fails: the updater binary that last ran well (the
+# updater/previous link) points updater/current back at itself and records the version it left,
+# which is never switched to again. A newer release's updater is still taken once it self-tests.
+[Unit]
+Description=SN46 validator updater fallback (restore the previous updater)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/sn46/validator/updater/previous/sn46-updater --restore-updater
+TimeoutStartSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/sn46/validator/updater
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+CapabilityBoundingSet=
+InaccessiblePaths=-/etc/sn46/signer.key -/etc/sn46/auditor.key -/etc/sn46/hotkey.uri

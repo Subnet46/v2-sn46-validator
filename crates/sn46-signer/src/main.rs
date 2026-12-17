@@ -1,18 +1,26 @@
 //! `sn46-signer <deployment file> --role primary [--force-fail] [--corrupt-readback]`
 //! `sn46-signer <deployment file> --role watchdog`
 //! `sn46-signer --new-key <file> | --public-key <file>`
-//! `sn46-signer --help | --version`
+//! `sn46-signer <deployment file> --role primary|watchdog --check`
+//! `sn46-signer --formats | --help | --version`
 //!
 //! Exit codes: 0 for `--help` and `--version`, 2 for bad arguments, 78 (`EX_CONFIG`) for what the
 //! operator must fix (the deployment file, a key file, a hotkey the subnet does not know as a
 //! validator), 1 for the rest (a chain that cannot be reached at start). The systemd units do not
 //! restart after 2 or 78.
 //!
-//! The primary closes, audits, submits and settles every epoch (`primary` module). The watchdog
+//! The primary closes, audits, submits and settles every epoch (`cycle` module). The watchdog
 //! (on a second machine, with a copy of the hotkey) writes the burn row when the primary is
-//! silent near the end of an epoch (`watchdog` module); it reads no database. The fault
+//! silent near the end of an epoch (`watchdog` module); it reads no ledger. The primary reaches
+//! the ledger only through control's endpoint (ADR 0026), with its own key, which it binds to the
+//! hotkey together with the auditor's at every start. The fault
 //! flags exist only in dev builds (X11). Mode A or B follows the chain: commit-reveal on means
-//! mode A. The process ticks every two seconds and logs a chain outage instead of stopping.
+//! mode A. The process ticks every two seconds and logs what each operation of a tick met (a
+//! failed settlement, close, audit or send by name; a chain outage as one) instead of stopping.
+//!
+//! Under systemd each role writes its report and holds its round lock in `RUNTIME_DIRECTORY`
+//! (`health` module), which the updater reads to judge a release. A tick that runs past
+//! `TICK_MAX` (20 minutes) ends the process with 75; systemd starts it again.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -22,22 +30,28 @@ use std::time::Duration;
 
 use sn46_audit::price::{DEFAULT_TAO_PRICE_URL, QuoteCache, TaoQuotes};
 use sn46_chain::live::LiveChain;
+use sn46_endpoint::{HttpSource, KeyRole};
 use sn46_epoch::deploy::{Deployment, hex32};
-use sn46_epoch::store::Store;
+use sn46_epoch::source::EpochSource;
 use sn46_hop::crypto::SigningKey;
 use sn46_log::Level;
 use sn46_log::events::EpochEvent;
 use sn46_log::sink::Logger;
 use sn46_signer::Signer;
-use sn46_signer::audit::ProcessAuditor;
-use sn46_signer::primary::{Faults, Primary};
+use sn46_signer::cycle::audit::ProcessAuditor;
+use sn46_signer::cycle::report::Outages;
+use sn46_signer::cycle::{Faults, Primary};
+use sn46_signer::health::{
+    Boundaries, EXIT_TICK_OVERRUN, RECONNECT_AFTER, Reporter, Role, TICK, TICK_MAX, View, WATCH,
+    restart_welcome,
+};
 use sn46_types::ids::{Hotkey, UnixMillis};
 use subxt_signer::SecretUri;
 use subxt_signer::sr25519::Keypair;
 
-const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog
+const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdog [--check]
        sn46-signer --new-key <file> | --public-key <file>
-       sn46-signer --help | --version
+       sn46-signer --formats | --help | --version
   primary   closes, audits, submits and settles every epoch (/etc/sn46/signer.toml)
   watchdog  on a second machine, writes the burn row when the primary is silent
             (/etc/sn46/watchdog.toml)
@@ -45,6 +59,8 @@ const USAGE: &str = "usage: sn46-signer <deployment file> --role primary|watchdo
                 for key_file and prints its public key
   --public-key  prints the public key of the seed in <file> (signer_public_key,
                 auditor_public_key)
+  --check       reads the deployment file and the role's keys, no network: exit 0 or 78
+  --formats     prints the generation of the ledger data this release writes
   The deployment file's fields are in signer.example.toml; docs/OPERATOR.md has the rest.
   dev builds only: --force-fail, --corrupt-readback";
 /// The release tag this binary was built for (`SN46_VERSION` at build time), else `dev`.
@@ -54,15 +70,10 @@ const VERSION: &str = match option_env!("SN46_VERSION") {
 };
 /// Exit status for a configuration the operator must fix (sysexits.h `EX_CONFIG`).
 const EXIT_CONFIG: u8 = 78;
-/// How long the start-up look at the ledger may take.
+/// How long the start-up look at the ledger endpoint may take.
 const LEDGER_PROBE: Duration = Duration::from_secs(10);
-/// Between two looks of the watchdog.
-const WATCH: Duration = Duration::from_secs(6);
-/// Chain outages in a row after which the node connection is made anew.
-const RECONNECT_AFTER: u32 = 5;
-
-/// Between two ticks.
-const TICK: Duration = Duration::from_secs(2);
+/// How long the look at the chain's head for the report may take.
+const HEAD_WAIT: Duration = Duration::from_secs(30);
 
 fn now() -> UnixMillis {
     let since =
@@ -161,11 +172,51 @@ fn hotkey_pair(deploy: &Deployment) -> Result<Keypair, Stop> {
 }
 
 fn signing_key(path: &str) -> Result<SigningKey, Stop> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| Stop::config(format!("key_file {path}: {e}")))?;
-    let seed = hex32(&text).map_err(|e| Stop::config(format!("key_file {path}: {e}")))?;
-    SigningKey::from_seed(&seed)
-        .map_err(|_| Stop::config(format!("key_file {path}: the key does not load")))
+    sn46_endpoint::keys::load_key(path).map_err(|e| Stop::config(e.to_string()))
+}
+
+/// The signer's key, twice (it signs summaries, and the requests to the ledger endpoint), and
+/// the auditor's public key: the pair bound to the hotkey. The seed in `key_file` must be the
+/// one `signer_public_key` names: the endpoint takes summaries signed by the bound key only,
+/// and the auditor checks them against the named one.
+fn keys(file: &str, deploy: &Deployment) -> Result<(SigningKey, SigningKey, [u8; 32]), Stop> {
+    let key = signing_key(&deploy.key_file)?;
+    let named = hex32(&deploy.signer_public_key)
+        .map_err(|e| Stop::config(format!("{file}: signer_public_key: {e}")))?;
+    if key.public_key() != named {
+        return Err(Stop::config(format!(
+            "key_file {} is not the key signer_public_key names",
+            deploy.key_file
+        )));
+    }
+    let auditor = hex32(&deploy.auditor_public_key)
+        .map_err(|e| Stop::config(format!("{file}: auditor_public_key: {e}")))?;
+    if auditor == named {
+        return Err(Stop::config(format!("{file}: the signer and the auditor share one key")));
+    }
+    Ok((key, signing_key(&deploy.key_file)?, auditor))
+}
+
+/// Binds the signer's and the auditor's keys to the hotkey at the ledger endpoint. Until it has
+/// (control out of reach at start), every ledger call is refused and the burn row stays; tried
+/// again every tick. A refusal is said once, not every tick.
+async fn bind_keys(
+    source: &HttpSource,
+    auditor: [u8; 32],
+    pair: &Keypair,
+    said: &mut Option<String>,
+) -> bool {
+    match source.bind(auditor, |text| pair.sign(text).0).await {
+        Ok(_) => true,
+        Err(e) => {
+            let text = e.to_string();
+            if said.as_deref() != Some(text.as_str()) {
+                complain(&format!("binding the keys at the ledger endpoint: {text}; tried again"));
+                *said = Some(text);
+            }
+            false
+        }
+    }
 }
 
 fn faults(args: &[String]) -> Result<Faults, Stop> {
@@ -190,6 +241,10 @@ async fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "sn46-signer {VERSION}");
         return ExitCode::SUCCESS;
     }
+    if args.iter().any(|a| a == "--formats") {
+        let _ = writeln!(std::io::stdout(), "{}", sn46_signer::FORMATS);
+        return ExitCode::SUCCESS;
+    }
     if let Some(done) = key_command(&args) {
         return done;
     }
@@ -198,6 +253,15 @@ async fn main() -> ExitCode {
         complain(USAGE);
         return ExitCode::from(2);
     };
+    if args.iter().any(|a| a == "--check") {
+        return check(file, role, &args).map_or_else(
+            |e| {
+                complain(&e.text);
+                ExitCode::from(e.status)
+            },
+            |()| ExitCode::SUCCESS,
+        );
+    }
     let Ok((log, writer)) = Logger::start(std::io::stdout(), Level::Info, 10_000) else {
         return ExitCode::FAILURE;
     };
@@ -217,53 +281,194 @@ async fn main() -> ExitCode {
     )
 }
 
-async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -> Result<(), Stop> {
+/// Everything the primary reads before it goes on the network, checked against each other.
+struct PrimaryInputs {
+    deploy: Deployment,
+    faults: Faults,
+    config: sn46_epoch::close::EpochConfig,
+    /// Signs summaries.
+    key: SigningKey,
+    auditor_key: [u8; 32],
+    auditor: ProcessAuditor,
+    pair: Keypair,
+    source: HttpSource,
+    quotes: TaoQuotes,
+}
+
+fn primary_inputs(file: &str, args: &[String]) -> Result<PrimaryInputs, Stop> {
     let deploy = deployment(file)?;
     let faults = faults(args)?;
     let config = deploy.epoch_config().map_err(|e| Stop::config(format!("{file}: {e}")))?;
-    let key = signing_key(&deploy.key_file)?;
-    let auditor_key = hex32(&deploy.auditor_public_key)
-        .map_err(|e| Stop::config(format!("{file}: auditor_public_key: {e}")))?;
+    let (key, request_key, auditor_key) = keys(file, &deploy)?;
     let auditor = ProcessAuditor {
         bin: PathBuf::from(set(deploy.audit_bin.as_deref(), "audit_bin")?),
         config: PathBuf::from(set(deploy.audit_config.as_deref(), "audit_config")?),
     };
     let pair = hotkey_pair(&deploy)?;
+    let source =
+        HttpSource::new(&deploy.ledger_url, config.validator, KeyRole::Signer, request_key)
+            .map_err(|e| Stop::config(format!("ledger_url: {e}")))?;
+    chain_checks(&deploy)?;
+    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
+    let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
+    Ok(PrimaryInputs { deploy, faults, config, key, auditor_key, auditor, pair, source, quotes })
+}
+
+/// `--check`: the deployment file and the keys the role needs, read without any network, as the
+/// start reads them. The updater runs it on a release before switching to it.
+fn check(file: &str, role: &str, args: &[String]) -> Result<(), Stop> {
+    let (pair, validator) = match role {
+        "primary" => {
+            let p = primary_inputs(file, args)?;
+            same_identity(file, &p.deploy, &p.auditor.config.display().to_string())?;
+            (p.pair, p.config.validator)
+        }
+        "watchdog" => {
+            let deploy = deployment(file)?;
+            let config = deploy.epoch_config().map_err(|e| Stop::config(format!("{file}: {e}")))?;
+            chain_checks(&deploy)?;
+            (hotkey_pair(&deploy)?, config.validator)
+        }
+        _ => return Err(Stop { status: 2, text: USAGE.to_owned() }),
+    };
+    // The start refuses this too, only later, after the chain answers.
+    let held = Hotkey::from_public_key(pair.public_key().0);
+    if held != validator {
+        let why =
+            format!("hotkey_uri_file holds the hotkey {held}, but validator_hotkey is {validator}");
+        return Err(Stop::config(why));
+    }
+    Ok(())
+}
+
+/// The auditor's deployment file names the validator and the two keys this one names: a key
+/// rotated in one file only passes both files' own checks, and every audit fails after the start.
+fn same_identity(file: &str, deploy: &Deployment, audit_file: &str) -> Result<(), Stop> {
+    let audit = deployment(audit_file)?;
+    let named = |d: &Deployment| {
+        let keys = (hex32(&d.signer_public_key).ok(), hex32(&d.auditor_public_key).ok());
+        (d.validator_hotkey.clone(), keys)
+    };
+    if named(deploy) != named(&audit) {
+        return Err(Stop::config(format!(
+            "{file} and {audit_file} name another validator_hotkey, signer_public_key or \
+             auditor_public_key"
+        )));
+    }
+    Ok(())
+}
+
+async fn run_primary(file: &str, args: &[String], log: std::sync::Arc<Logger>) -> Result<(), Stop> {
+    let PrimaryInputs { deploy, faults, config, key, auditor_key, auditor, pair, source, quotes } =
+        primary_inputs(file, args)?;
     let hotkey = Hotkey::from_public_key(pair.public_key().0);
-    let bad_url = |e: String| Stop::config(format!("ledger_url: {e}"));
-    let ledger =
-        sn46_ledger::Ledger::connect(&deploy.ledger_url, 4).map_err(|e| bad_url(e.to_string()))?;
-    let store = Store::connect(&deploy.ledger_url, 4).map_err(|e| bad_url(e.to_string()))?;
-    probe_ledger(&store).await;
+    let binder = hotkey_pair(&deploy)?;
+    let mut said = None;
+    let mut bound = bind_keys(&source, auditor_key, &binder, &mut said).await;
+    if bound {
+        probe_ledger(&source).await;
+    }
     let chain = connect_chain(&deploy, pair, &log).await?;
     check_hotkey(&chain, config.netuid, &hotkey, &config.validator).await?;
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &hotkey).await?;
-    let signer = Signer { ledger, store, chain, config, key, auditor: auditor_key, hotkey };
-    let url = deploy.tao_price_url.as_deref().unwrap_or(DEFAULT_TAO_PRICE_URL);
-    let quotes = TaoQuotes::new(url).map_err(|e| Stop::config(format!("tao_price_url: {e}")))?;
+    let signer = Signer { source, chain, config, key, auditor: auditor_key, hotkey };
     let price = QuoteCache::new(Some(quotes), deploy.tao_usd_fallback_cents);
     let mut primary = Primary::new(signer, auditor, faults, price, log.clone());
-    let mut outages = 0u32;
+    let mut outages = Outages::new(RECONNECT_AFTER);
+    let mut health = reporter(Role::Primary)?;
     loop {
-        if let Err(e) = primary.tick().await {
-            if let Some(what) = e.runtime_changed() {
-                log.log(now(), &EpochEvent::ChainSettingChanged { what });
+        note(health.begin(now().get()));
+        let ticked = tokio::time::timeout(TICK_MAX, async {
+            if !bound {
+                bound = bind_keys(&primary.signer.source, auditor_key, &binder, &mut said).await;
             }
-            let detail = sn46_log::Detail::from_untrusted(&e.to_string());
-            log.log(now(), &EpochEvent::ChainUnavailable { detail });
-            outages = if e.is_outage() { outages.saturating_add(1) } else { 0 };
-        } else {
-            outages = 0;
+            primary.tick().await
+        });
+        let Ok(report) = ticked.await else {
+            note(health.overrun(now().get()));
+            return Err(overrun());
+        };
+        let restart = primary_restart_ok(&primary, &report).await;
+        note(health.tick_end(now().get(), &report, restart));
+        for event in report.events() {
+            log.log(now(), &event);
         }
+        // An outage counts once a tick, however many operations met it.
+        outages.note(&report);
         // The client does not reconnect by itself: a dropped node connection is made anew.
-        if outages >= RECONNECT_AFTER
+        if outages.due()
             && let Ok(chain) = connect_chain(&deploy, hotkey_pair(&deploy)?, &log).await
         {
             primary.signer.chain = chain;
-            outages = 0;
+            outages.reset();
         }
         tokio::time::sleep(TICK).await;
     }
+}
+
+/// The process's reporter, or a stop when its runtime directory cannot be used.
+fn reporter(role: Role) -> Result<Reporter, Stop> {
+    Reporter::from_env(role, now().get())
+        .map_err(|e| Stop::later(format!("runtime directory (report and lock): {e}")))
+}
+
+/// A report that could not be written: said, and the process goes on (the updater then sees a
+/// silent unit, which is the truth).
+fn note(written: std::io::Result<()>) {
+    if let Err(e) = written {
+        complain(&format!("writing the report: {e}"));
+    }
+}
+
+fn overrun() -> Stop {
+    Stop {
+        status: EXIT_TICK_OVERRUN,
+        text: format!("a tick ran past {} s; exiting for a fresh start", TICK_MAX.as_secs()),
+    }
+}
+
+/// Whether a restart is welcome after this tick: no close owed, no row waiting to be sent, no
+/// commit still to be journalled and the boundary not near; or the runtime left this release
+/// behind ([`restart_welcome`]).
+async fn primary_restart_ok(
+    primary: &Primary<LiveChain, HttpSource, ProcessAuditor>,
+    report: &sn46_signer::cycle::report::TickReport,
+) -> bool {
+    use sn46_chain::ChainClient as _;
+    let idle = primary.state().restart_welcome();
+    if report.runtime_changed() || !idle {
+        return restart_welcome(report.runtime_changed(), idle, None);
+    }
+    let Some((last_epoch, tempo)) = primary.epoch_shape() else { return false };
+    let Ok(Ok(tip)) = tokio::time::timeout(HEAD_WAIT, primary.signer.chain.tip()).await else {
+        return false;
+    };
+    let view = View { head: tip.block.get(), last_epoch: last_epoch.get(), tempo };
+    restart_welcome(false, idle, Some(view))
+}
+
+/// One look of the watchdog, with its report and round lock around it; `None` when it ran past
+/// `TICK_MAX`.
+async fn look(
+    health: &mut Reporter,
+    boundaries: &mut Boundaries,
+    looking: impl Future<Output = Result<sn46_signer::watchdog::Watch, sn46_chain::ClientError>>,
+) -> Option<Result<sn46_signer::watchdog::Watch, sn46_chain::ClientError>> {
+    note(health.begin(now().get()));
+    let Ok(looked) = tokio::time::timeout(TICK_MAX, looking).await else {
+        note(health.overrun(now().get()));
+        return None;
+    };
+    let shape = looked.as_ref().ok().map(sn46_signer::watchdog::Watch::epoch);
+    let decided = boundaries.look(shape.map(|s| s.last_epoch.get()), looked.is_ok());
+    let view = looked.as_ref().ok().map(|w| {
+        let shape = w.epoch();
+        View { head: w.head().get(), last_epoch: shape.last_epoch.get(), tempo: shape.tempo }
+    });
+    let left_behind = matches!(looked, Err(sn46_chain::ClientError::RuntimeMismatch { .. }));
+    let restart = restart_welcome(left_behind, true, view);
+    note(health.check_end(now().get(), looked.is_ok(), restart, decided));
+    Some(looked)
 }
 
 async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Stop> {
@@ -277,8 +482,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     sn46_signer::start::check_burn_uid(&chain, config.netuid, config.burn_uid, &ours).await?;
     let mut outages = 0u32;
     let mut known = None;
+    let mut health = reporter(Role::Watchdog)?;
+    let mut boundaries = Boundaries::default();
     loop {
-        let looked = watch_with(&chain, config.netuid, config.burn_uid, &ours, &mut known).await;
+        let looking = watch_with(&chain, config.netuid, config.burn_uid, &ours, &mut known);
+        let Some(looked) = look(&mut health, &mut boundaries, looking).await else {
+            return Err(overrun());
+        };
         outages = if matches!(looked, Err(sn46_chain::ClientError::Unavailable)) {
             outages.saturating_add(1)
         } else {
@@ -291,13 +501,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
             outages = 0;
         }
         match looked {
-            Ok(Watch::Quiet { head, primary_seen_blocks_ago }) => {
+            Ok(Watch::Quiet { head, primary_seen_blocks_ago, .. }) => {
                 let ago = u32::try_from(primary_seen_blocks_ago).unwrap_or(u32::MAX);
                 let beat =
                     EpochEvent::SecondSubmitterHeartbeat { head, primary_seen_blocks_ago: ago };
                 log.log(now(), &beat);
             }
-            Ok(Watch::Burned { head }) => {
+            Ok(Watch::Burned { head, .. }) => {
                 let block = sn46_types::ids::Block::new(head.get());
                 if let Some(epoch) =
                     sn46_types::ids::EpochId::new(config.network, config.netuid, block, block)
@@ -317,6 +527,13 @@ async fn run_watchdog(file: &str, log: std::sync::Arc<Logger>) -> Result<(), Sto
     }
 }
 
+/// The deployment's `chain_checks` mode, when this build may use it: `--check` refuses offline
+/// what the start would refuse once it connects.
+fn chain_checks(deploy: &Deployment) -> Result<sn46_chain::ChainChecks, Stop> {
+    sn46_audit::chain_checks(deploy, sn46_chain::ChainChecks::allowed)
+        .map_err(|e| Stop::config(e.to_string()))
+}
+
 /// A field the primary needs that the watchdog's copy of the file may leave out.
 fn set<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, Stop> {
     value.ok_or_else(|| Stop::config(format!("{name} is not set")))
@@ -329,7 +546,7 @@ async fn connect_chain(
     pair: Keypair,
     log: &Logger,
 ) -> Result<LiveChain, Stop> {
-    let checks = deploy.chain_checks().map_err(|e| Stop::config(e.to_string()))?;
+    let checks = chain_checks(deploy)?;
     log.log(now(), &sn46_log::events::EpochEvent::ChainChecks { mode: checks.name() });
     let stop = |url: &str, e: sn46_chain::ClientError| match e {
         sn46_chain::ClientError::Unavailable => Stop::later(format!("chain: no answer from {url}")),
@@ -366,10 +583,11 @@ async fn check_hotkey(
     Ok(())
 }
 
-/// One read of the ledger at start, so a wrong `ledger_url` shows up in the first lines of the
-/// log. The signer runs on either way: the burn row it owes at start does not wait for the ledger.
-async fn probe_ledger(store: &Store) {
-    match tokio::time::timeout(LEDGER_PROBE, store.summary_at(0)).await {
+/// One read through the ledger endpoint at start, so a wrong `ledger_url` or a key control does
+/// not take shows up in the first lines of the log. The signer runs on either way: the burn row
+/// it owes at start does not wait for the ledger.
+async fn probe_ledger(source: &impl EpochSource) {
+    match tokio::time::timeout(LEDGER_PROBE, source.summary_at(0)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => complain(&format!("ledger_url: {e}; starting anyway, retried every tick")),
         Err(_) => complain(&format!(

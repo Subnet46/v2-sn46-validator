@@ -1,5 +1,7 @@
-# On a v* tag: build sn46-signer and sn46-audit for Linux x86_64 and aarch64 (native runners), attach the
-# tarballs and SHA256SUMS to the GitHub release. install.sh downloads from there.
+# On a v* tag: build sn46-signer, sn46-audit and sn46-updater for Linux x86_64 and aarch64 (native
+# runners), attach the tarballs and SHA256SUMS to the GitHub release. CI never signs: the fleet
+# root's RELEASE record is added to the release after a local rebuild matched (ADR 0024);
+# install.sh and the updater take nothing without it.
 name: release
 
 on:
@@ -41,8 +43,10 @@ jobs:
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           # `sn46-signer --version` names the release.
           export SN46_VERSION="$GITHUB_REF_NAME"
+          # The report names the revision the release record's git_rev must match.
+          export SN46_GIT_REV="$(git rev-parse HEAD)"
           export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME/.cargo=/cargo"
-          cargo build --release --locked --target ${{ matrix.target }} -p sn46-signer -p sn46-audit
+          cargo build --release --locked --target ${{ matrix.target }} -p sn46-signer -p sn46-audit -p sn46-updater
       - name: Package
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -72,4 +76,4 @@ jobs:
         run: >
           gh release create "$GITHUB_REF_NAME" dist/*
           --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME"
-          --notes "sn46-validator $GITHUB_REF_NAME. Install: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/dev/install.sh | sh"
+          --notes "sn46-validator $GITHUB_REF_NAME. Installable once its signed RELEASE record is attached."

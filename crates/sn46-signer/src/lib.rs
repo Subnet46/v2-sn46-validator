@@ -1,14 +1,18 @@
 //! The validator's signer (PRD P6, ADR 0009). Work collected in epoch N (by ledger watermark) is
 //! paid by the row submitted during N+1 (C4):
 //!
-//! - [`close`]: at the end of N, record the watermark, gather the facts, build, sign and store the
-//!   summary;
-//! - [`audit`]: run the independent auditor as its own process and read its signed verdict;
+//! - [`cycle`]: the loop that does all of it at each boundary, and the state it holds between ticks
+//!   ([`cycle::state`]);
+//! - [`cycle::close`]: at the end of N, the facts up to the epoch's recorded watermark, the summary
+//!   built, signed and stored;
+//! - [`cycle::audit`]: run the independent auditor as its own process and read its signed verdict;
 //! - [`gate`]: the pre-submit checks: the audited row, or the burn row on any failure;
+//! - [`burn`]: the burn row, built and checked in one place for every writer of it;
 //! - [`submit`]: mode A (commit, reveal confirmed) and mode B (set, read back, burn restored);
-//! - [`settle`]: after the row paid, the credits settled against the claim epoch, rest carried;
-//! - [`primary`]: the loop that does all of it at each boundary;
-//! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet).
+//! - [`cycle::settle`]: after the row paid, the credits settled against the claim epoch, rest
+//!   carried;
+//! - [`start`]: the checks before the first tick (our hotkey is a validator on the subnet);
+//! - [`health`]: the report line and the round lock the updater judges a release by.
 //!
 //! - [`watchdog`]: the burn-only dead-man submitter, holding our hotkey; it never builds a row.
 #![forbid(unsafe_code)]
@@ -16,20 +20,24 @@
 #[cfg(all(feature = "dev", not(debug_assertions)))]
 compile_error!("the dev feature (--corrupt-readback, --force-fail) is refused in release builds");
 
-pub mod audit;
-pub mod close;
+/// The generation of the ledger data this release writes and reads (`--formats`): 2 is the
+/// summary carrying its work-set hash, kept per validator behind control's endpoint. A release
+/// that prints a lower number cannot read what this one wrote; the updater never rolls back to it.
+pub const FORMATS: u32 = 2;
+
+pub mod burn;
+pub mod cycle;
 pub mod gate;
-pub mod primary;
-pub mod settle;
+pub mod health;
 pub mod start;
 pub mod submit;
 pub mod watchdog;
 
-/// What the primary signer works with.
+/// What the primary signer works with: the ledger as its validator sees it (`S`, an
+/// `sn46_epoch::source::EpochSource`) and the chain (`C`).
 #[derive(Debug)]
-pub struct Signer<C> {
-    pub ledger: sn46_ledger::Ledger,
-    pub store: sn46_epoch::store::Store,
+pub struct Signer<C, S> {
+    pub source: S,
     pub chain: C,
     pub config: sn46_epoch::close::EpochConfig,
     /// Signs summaries (ed25519).
@@ -47,18 +55,40 @@ pub enum SignerError {
     Epoch(#[from] sn46_epoch::EpochError),
     #[error("chain: {0}")]
     Chain(#[from] sn46_chain::ClientError),
-    #[error("ledger: {0}")]
-    Ledger(String),
+    #[error("{what} timed out")]
+    TimedOut { what: &'static str },
+    #[error("an epoch of no blocks")]
+    EmptyEpoch,
+    #[error("a stored summary does not parse")]
+    StoredSummaryUnreadable,
+    #[error("the burn row is refused: {0}")]
+    BurnRefused(#[from] burn::BurnRefused),
+    #[error("no watermark is recorded for the epoch yet")]
+    NoWatermark,
+    #[error("the chain's credits do not form a credit list: {0}")]
+    Credits(#[from] sn46_types::epoch::CreditedError),
     #[error("summary: {0}")]
     Summary(#[from] sn46_payout::summary::SummaryError),
     #[error("the auditor did not run: {0}")]
     Auditor(String),
+    /// With why: the reason of the verdict the auditor stored (bounded), or what else kept an ok
+    /// from standing.
+    #[error("no signed ok from the auditor: {0}")]
+    AuditRefused(String),
     #[error("a summary for this epoch is already stored with another hash")]
     OtherSummaryStored,
+    /// A summary with no work hash (the ledger's migration seeded it unsettled) whose bytes this
+    /// signer's key did not sign, or that are not stored under their own hash: never settled.
+    #[error("a seeded summary is not signed by this signer's key")]
+    SeededSummaryNotOurs,
     #[error("settle: {0}")]
     Settle(#[from] sn46_payout::summary::SettleError),
     #[error("price: {0}")]
     Price(#[from] sn46_audit::price::PriceError),
+    #[error("the cycle refused a move: {0}")]
+    Cycle(#[from] cycle::state::Illegal),
+    #[error("the row read back from the chain is not the row sent")]
+    ReadBackMismatch,
 }
 
 impl SignerError {
@@ -84,12 +114,6 @@ impl SignerError {
             )) => Some(item),
             _ => None,
         }
-    }
-}
-
-impl From<sn46_ledger::LedgerError> for SignerError {
-    fn from(e: sn46_ledger::LedgerError) -> Self {
-        Self::Ledger(e.to_string())
     }
 }
 
